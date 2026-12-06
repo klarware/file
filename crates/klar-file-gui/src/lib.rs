@@ -100,6 +100,27 @@ enum Message {
     ExitApp,
 }
 
+enum LazyClipboard {
+    Uninit,
+    Ready(arboard::Clipboard),
+    Disabled,
+}
+
+impl LazyClipboard {
+    fn get_mut(&mut self) -> Option<&mut arboard::Clipboard> {
+        if matches!(self, Self::Uninit) {
+            *self = match arboard::Clipboard::new() {
+                Ok(cb) => Self::Ready(cb),
+                Err(_) => Self::Disabled,
+            };
+        }
+        match self {
+            Self::Ready(cb) => Some(cb),
+            Self::Uninit | Self::Disabled => None,
+        }
+    }
+}
+
 struct GuiApp {
     browser: Browser,
     places: Vec<Place>,
@@ -112,7 +133,7 @@ struct GuiApp {
     path_input_id: text_input::Id,
     filter_input_id: text_input::Id,
     last_click: Option<(Instant, usize)>,
-    clipboard: Option<arboard::Clipboard>,
+    clipboard: LazyClipboard,
     status_msg: String,
 }
 
@@ -131,7 +152,7 @@ impl GuiApp {
             path_input_id: text_input::Id::unique(),
             filter_input_id: text_input::Id::unique(),
             last_click: None,
-            clipboard: arboard::Clipboard::new().ok(),
+            clipboard: LazyClipboard::Uninit,
             status_msg: String::new(),
         }
     }
@@ -345,7 +366,7 @@ impl GuiApp {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                if let Some(cb) = self.clipboard.as_mut() {
+                if let Some(cb) = self.clipboard.get_mut() {
                     let _ = cb.set_text(text);
                     self.status_msg = "Path copied to clipboard".to_owned();
                 }
@@ -1382,7 +1403,7 @@ mod tests {
 
     fn test_app(dir: &std::path::Path) -> GuiApp {
         let mut app = GuiApp::new(Browser::open(dir).unwrap());
-        app.clipboard = None;
+        app.clipboard = LazyClipboard::Disabled;
         app
     }
 

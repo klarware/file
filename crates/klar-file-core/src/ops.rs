@@ -374,11 +374,17 @@ pub fn list_places() -> Vec<Place> {
 
     #[cfg(target_os = "windows")]
     {
-        for letter in b'A'..=b'Z' {
-            let drive = PathBuf::from(format!("{}:\\", letter as char));
-            if drive.exists() {
+        unsafe extern "system" {
+            fn GetLogicalDrives() -> u32;
+        }
+        // SAFETY: GetLogicalDrives takes no arguments and returns a bitmask of mounted drives.
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0u32..26 {
+            if (mask & (1 << i)) != 0 {
+                let letter = (b'A' + i as u8) as char;
+                let drive = PathBuf::from(format!("{letter}:\\"));
                 places.push(Place {
-                    label: format!("Drive ({}:)", letter as char),
+                    label: format!("Drive ({letter}:)"),
                     path: drive,
                     is_drive: true,
                 });

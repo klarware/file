@@ -10,11 +10,17 @@ build:
 build-win:
     cargo build -p klar-file --target x86_64-pc-windows-gnu
 
+build-win-release:
+    cargo build -p klar-file --release --target x86_64-pc-windows-gnu
+
 run *args:
     cargo run -p klar-file -- {{args}}
 
 run-win *args: build-win
     ./target/x86_64-pc-windows-gnu/debug/klar-file.exe {{args}}
+
+run-win-release *args: build-win-release
+    ./target/x86_64-pc-windows-gnu/release/klar-file.exe {{args}}
 
 test:
     cargo test --workspace --all-targets -- -q

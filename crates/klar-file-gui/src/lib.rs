@@ -438,7 +438,7 @@ impl GuiApp {
             Message::ModalCancel => {
                 self.modal = None;
             }
-            Message::ExitApp => return iced::exit(),
+            Message::ExitApp => return fast_exit(),
             Message::KeyEvent {
                 key,
                 modified_key,
@@ -634,7 +634,7 @@ impl GuiApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        event::listen_with(|evt, status, _id| match evt {
+        let events = event::listen_with(|evt, status, _id| match evt {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
                 modified_key,
@@ -650,7 +650,9 @@ impl GuiApp {
                 Some(Message::ModifiersChanged(mods))
             }
             _ => None,
-        })
+        });
+        let close = window::close_requests().map(|_| Message::ExitApp);
+        Subscription::batch([events, close])
     }
 
     fn menu_bar_button(&self, label: &'static str, kind: MenuKind) -> Element<'_, Message> {
@@ -1381,6 +1383,13 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn fast_exit() -> Task<Message> {
+    #[cfg(not(test))]
+    std::process::exit(0);
+    #[cfg(test)]
+    iced::exit()
+}
+
 /// Launch the cross-platform `iced` GUI frontend.
 pub fn run(browser: Browser) -> iced::Result {
     let initial = GuiApp::new(browser);
@@ -1390,6 +1399,7 @@ pub fn run(browser: Browser) -> iced::Result {
         .theme(|_| Theme::Dark)
         .window(window::Settings {
             icon,
+            exit_on_close_request: false,
             ..window::Settings::default()
         })
         .run_with(move || (initial, Task::none()))

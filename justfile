@@ -13,6 +13,9 @@ build-win:
 build-win-release:
     cargo build -p klar-file --release --target x86_64-pc-windows-gnu
 
+install:
+    cargo install --path crates/klar-file
+
 run *args:
     cargo run -p klar-file -- {{args}}
 

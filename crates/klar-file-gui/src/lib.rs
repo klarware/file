@@ -184,13 +184,17 @@ impl GuiApp {
                 self.open_menu = None;
             }
             Message::Navigate(path) => match self.browser.navigate(&path) {
-                Ok(()) => self.sync_path_input(),
+                Ok(()) => {
+                    self.last_click = None;
+                    self.sync_path_input();
+                }
                 Err(e) => self.status_msg = format!("Cannot open '{}': {e}", path.display()),
             },
             Message::GoBack => {
                 if let Err(e) = self.browser.go_back() {
                     self.status_msg = format!("Back failed: {e}");
                 } else {
+                    self.last_click = None;
                     self.sync_path_input();
                 }
             }
@@ -198,6 +202,7 @@ impl GuiApp {
                 if let Err(e) = self.browser.go_forward() {
                     self.status_msg = format!("Forward failed: {e}");
                 } else {
+                    self.last_click = None;
                     self.sync_path_input();
                 }
             }
@@ -205,10 +210,12 @@ impl GuiApp {
                 if let Err(e) = self.browser.go_up() {
                     self.status_msg = format!("Up failed: {e}");
                 } else {
+                    self.last_click = None;
                     self.sync_path_input();
                 }
             }
             Message::Refresh => {
+                self.last_click = None;
                 self.places = list_places();
                 if let Err(e) = self.browser.refresh() {
                     self.status_msg = format!("Refresh failed: {e}");
@@ -225,7 +232,12 @@ impl GuiApp {
                 self.path_input = val;
             }
             Message::SubmitPath => {
-                let target = PathBuf::from(self.path_input.trim());
+                let raw = PathBuf::from(self.path_input.trim());
+                let target = if raw.is_relative() {
+                    self.browser.current_dir().join(raw)
+                } else {
+                    raw
+                };
                 if target.is_dir() {
                     return self.update(Message::Navigate(target));
                 } else if target.is_file() {
@@ -244,15 +256,19 @@ impl GuiApp {
                 return text_input::focus(self.filter_input_id.clone());
             }
             Message::FilterChanged(q) => {
+                self.last_click = None;
                 self.browser.set_filter(q);
             }
             Message::ClearFilter => {
+                self.last_click = None;
                 self.browser.set_filter(String::new());
             }
             Message::SetSort(key) => {
+                self.last_click = None;
                 self.browser.set_sort(key);
             }
             Message::ToggleHidden => {
+                self.last_click = None;
                 self.browser.toggle_hidden();
             }
             Message::ClickRow(idx) => {
@@ -379,11 +395,11 @@ impl GuiApp {
                             Err(e) => self.status_msg = format!("Rename failed: {e}"),
                         }
                     }
-                    Modal::ConfirmDelete { permanent, .. } => {
+                    Modal::ConfirmDelete { paths, permanent } => {
                         let res = if permanent {
-                            self.browser.delete_selected_permanently()
+                            self.browser.delete_paths_permanently(&paths)
                         } else {
-                            self.browser.trash_selected()
+                            self.browser.trash_paths(&paths)
                         };
                         match res {
                             Ok(n) => {
@@ -497,19 +513,19 @@ impl GuiApp {
 
         // Global Ctrl/Cmd shortcuts
         if cmd_mod && !alt {
-            if is_char('l') {
+            if !shift && is_char('l') {
                 return self.update(Message::StartEditPath);
             }
-            if is_char('f') {
+            if !shift && is_char('f') {
                 return self.update(Message::FocusFilter);
             }
-            if is_char('q') {
+            if !shift && is_char('q') {
                 return self.update(Message::ExitApp);
             }
-            if is_char('h') {
+            if !shift && is_char('h') {
                 return self.update(Message::ToggleHidden);
             }
-            if is_char('t') {
+            if !shift && is_char('t') {
                 return self.update(Message::OpenTerminal);
             }
             if shift && is_char('n') {
@@ -1007,7 +1023,12 @@ impl GuiApp {
         }
 
         let file_pane_body: Element<'_, Message> = if list_rows.is_empty() {
-            container(center(text("Folder is empty").size(13).color(FG_MUTED)))
+            let empty_msg = if self.browser.filter().is_empty() {
+                "Folder is empty"
+            } else {
+                "No matching items"
+            };
+            container(center(text(empty_msg).size(13).color(FG_MUTED)))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(|_theme| container::Style {
@@ -1034,10 +1055,14 @@ impl GuiApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
+        let below_menu = column![nav_bar, horizontal_rule(1), split_body]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
         let body: Element<'_, Message> = if let Some(kind) = self.open_menu {
-            stack![split_body, self.menu_dropdown(kind)].into()
+            stack![below_menu, self.menu_dropdown(kind)].into()
         } else {
-            split_body.into()
+            below_menu.into()
         };
 
         // Status bar
@@ -1088,8 +1113,6 @@ impl GuiApp {
 
         let base = column![
             menu_bar,
-            horizontal_rule(1),
-            nav_bar,
             horizontal_rule(1),
             body,
             horizontal_rule(1),
@@ -1391,5 +1414,44 @@ mod tests {
         let _ = app.update(Message::ModalInputChanged("photos".to_owned()));
         let _ = app.update(Message::ModalSubmit);
         assert!(dir.path().join("photos").is_dir());
+    }
+
+    #[test]
+    fn confirm_delete_uses_captured_paths_and_submit_path_resolves_relative() {
+        let dir = TempDir::new().unwrap();
+        let keep = dir.path().join("keep.txt");
+        let drop_me = dir.path().join("drop.txt");
+        let sub = dir.path().join("sub");
+        fs::write(&keep, "keep").unwrap();
+        fs::write(&drop_me, "drop").unwrap();
+        fs::create_dir(&sub).unwrap();
+
+        let mut app = test_app(dir.path());
+        let drop_idx = app
+            .browser
+            .entries()
+            .iter()
+            .position(|e| e.name == "drop.txt")
+            .unwrap();
+        app.browser.select_only(drop_idx);
+        let _ = app.update(Message::RequestDelete { permanent: true });
+
+        // Change selection while modal is open: ModalSubmit must delete the captured path, not the new selection
+        let keep_idx = app
+            .browser
+            .entries()
+            .iter()
+            .position(|e| e.name == "keep.txt")
+            .unwrap();
+        app.browser.select_only(keep_idx);
+        let _ = app.update(Message::ModalSubmit);
+        assert!(!drop_me.exists());
+        assert!(keep.is_file());
+
+        // Relative path in address bar resolves against current_dir
+        let _ = app.update(Message::StartEditPath);
+        let _ = app.update(Message::PathInputChanged("sub".to_owned()));
+        let _ = app.update(Message::SubmitPath);
+        assert_eq!(app.browser.current_dir(), sub.as_path());
     }
 }

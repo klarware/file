@@ -104,7 +104,8 @@ pub struct Browser {
 
 impl Browser {
     pub fn open(start_dir: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let dir = start_dir.as_ref().to_path_buf();
+        let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let dir = normalize_dir_path(start_dir.as_ref(), &base);
         let mut browser = Self {
             current_dir: dir.clone(),
             all_entries: Vec::new(),
@@ -209,7 +210,7 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, dir: impl AsRef<Path>) -> Result<(), CoreError> {
-        let dir = dir.as_ref().to_path_buf();
+        let dir = normalize_dir_path(dir.as_ref(), &self.current_dir);
         let listed = read_dir_entries(&dir)?;
         self.current_dir = dir.clone();
         self.all_entries = listed;
@@ -359,6 +360,7 @@ impl Browser {
 
     pub fn clear_selection(&mut self) {
         self.selected.clear();
+        self.cursor = None;
         self.anchor = None;
     }
 
@@ -405,7 +407,7 @@ impl Browser {
     pub fn create_folder(&mut self, raw_name: &str) -> Result<PathBuf, CoreError> {
         let name = validate_entry_name(raw_name)?;
         let target = self.current_dir.join(name);
-        if target.exists() {
+        if fs::symlink_metadata(&target).is_ok() {
             return Err(CoreError::AlreadyExists(target));
         }
         fs::create_dir(&target)?;
@@ -424,7 +426,14 @@ impl Browser {
         if dst == src {
             return Ok(dst);
         }
-        if dst.exists() {
+        let is_case_only_on_ci_fs = cfg!(any(target_os = "windows", target_os = "macos"))
+            && src.parent() == dst.parent()
+            && src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .zip(dst.file_name().and_then(|s| s.to_str()))
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if fs::symlink_metadata(&dst).is_ok() && !is_case_only_on_ci_fs {
             return Err(CoreError::AlreadyExists(dst));
         }
         fs::rename(src, &dst)?;
@@ -468,76 +477,162 @@ impl Browser {
         let Some(clip) = self.clipboard.clone() else {
             return Ok(0);
         };
+        let cur_canon =
+            fs::canonicalize(&self.current_dir).unwrap_or_else(|_| self.current_dir.clone());
         let mut pasted = Vec::new();
+        let mut completed_cut: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut first_err: Option<CoreError> = None;
+
         for src in &clip.paths {
             let Some(name) = src.file_name() else {
                 continue;
             };
             match clip.op {
                 ClipboardOp::Copy => {
-                    let dst = unique_destination(&self.current_dir, name);
-                    copy_recursive(src, &dst)?;
+                    let dst = match unique_destination(&self.current_dir, name) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            first_err = Some(e);
+                            break;
+                        }
+                    };
+                    if let Err(e) = copy_recursive(src, &dst) {
+                        first_err = Some(e);
+                        break;
+                    }
                     pasted.push(dst);
                 }
                 ClipboardOp::Cut => {
-                    let dst = unique_destination(&self.current_dir, name);
+                    let same_dir = src.parent().is_some_and(|p| {
+                        let p_canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                        p_canon == cur_canon
+                    });
+                    if same_dir {
+                        completed_cut.insert(src.clone());
+                        continue;
+                    }
+                    let dst = match unique_destination(&self.current_dir, name) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            first_err = Some(e);
+                            break;
+                        }
+                    };
                     if src != &dst {
-                        move_entry(src, &dst)?;
+                        if let Err(e) = move_entry(src, &dst) {
+                            first_err = Some(e);
+                            break;
+                        }
                         pasted.push(dst);
                     }
+                    completed_cut.insert(src.clone());
                 }
             }
         }
+
         if clip.op == ClipboardOp::Cut {
-            self.clipboard = None;
+            let remaining: Vec<PathBuf> = clip
+                .paths
+                .iter()
+                .filter(|p| !completed_cut.contains(*p))
+                .cloned()
+                .collect();
+            if remaining.is_empty() {
+                self.clipboard = None;
+            } else {
+                self.clipboard = Some(FileClipboard {
+                    op: ClipboardOp::Cut,
+                    paths: remaining,
+                });
+            }
         }
+
         let count = pasted.len();
-        crate::diag::info(&format!(
-            "pasted {count} item(s) ({:?}) into '{}'",
-            clip.op,
-            self.current_dir.display()
-        ));
-        self.refresh()?;
-        self.selected.clear();
-        for p in &pasted {
-            self.selected.insert(p.clone());
+        if count > 0 {
+            crate::diag::info(&format!(
+                "pasted {count} item(s) ({:?}) into '{}'",
+                clip.op,
+                self.current_dir.display()
+            ));
         }
-        if let Some(first) = pasted.first()
-            && let Some(idx) = self.entries.iter().position(|e| &e.path == first)
-        {
-            self.cursor = Some(idx);
-            self.anchor = Some(idx);
+
+        let refresh_res = self.refresh();
+        if !pasted.is_empty() {
+            self.selected.clear();
+            for p in &pasted {
+                self.selected.insert(p.clone());
+            }
+            if let Some(first) = pasted.first()
+                && let Some(idx) = self.entries.iter().position(|e| &e.path == first)
+            {
+                self.cursor = Some(idx);
+                self.anchor = Some(idx);
+            }
         }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        refresh_res?;
         Ok(count)
     }
 
     pub fn trash_selected(&mut self) -> Result<usize, CoreError> {
         let paths = self.selected_paths();
+        self.trash_paths(&paths)
+    }
+
+    pub fn trash_paths(&mut self, paths: &[PathBuf]) -> Result<usize, CoreError> {
         if paths.is_empty() {
             return Ok(0);
         }
         let count = paths.len();
-        trash_entries(&paths)?;
-        crate::diag::info(&format!("trashed {count} item(s)"));
-        self.selected.clear();
-        self.refresh()?;
+        let res = trash_entries(paths);
+        if res.is_ok() {
+            crate::diag::info(&format!("trashed {count} item(s)"));
+            for p in paths {
+                self.selected.remove(p);
+            }
+        }
+        let refresh_res = self.refresh();
+        res?;
+        refresh_res?;
         Ok(count)
     }
 
     pub fn delete_selected_permanently(&mut self) -> Result<usize, CoreError> {
         let paths = self.selected_paths();
+        self.delete_paths_permanently(&paths)
+    }
+
+    pub fn delete_paths_permanently(&mut self, paths: &[PathBuf]) -> Result<usize, CoreError> {
         if paths.is_empty() {
             return Ok(0);
         }
         let count = paths.len();
-        delete_permanently(&paths)?;
-        crate::diag::info(&format!("permanently deleted {count} item(s)"));
-        self.selected.clear();
-        self.refresh()?;
+        let res = delete_permanently(paths);
+        if res.is_ok() {
+            crate::diag::info(&format!("permanently deleted {count} item(s)"));
+            for p in paths {
+                self.selected.remove(p);
+            }
+        }
+        let refresh_res = self.refresh();
+        res?;
+        refresh_res?;
         Ok(count)
     }
 
     fn rebuild_visible(&mut self) {
+        let prev_cursor_path = self
+            .cursor
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.path.clone());
+        let prev_anchor_path = self
+            .anchor
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.path.clone());
+
         let query = self.filter.to_lowercase();
         let mut visible: Vec<FileEntry> = self
             .all_entries
@@ -585,11 +680,35 @@ impl Browser {
         // Prune selections no longer present
         let present: BTreeSet<&Path> = self.entries.iter().map(|e| e.path.as_path()).collect();
         self.selected.retain(|p| present.contains(p.as_path()));
-        if let Some(c) = self.cursor
-            && c >= self.entries.len()
-        {
-            self.cursor = self.entries.len().checked_sub(1);
+        self.cursor = prev_cursor_path.and_then(|p| self.entries.iter().position(|e| e.path == p));
+        self.anchor = prev_anchor_path.and_then(|p| self.entries.iter().position(|e| e.path == p));
+    }
+}
+
+fn normalize_dir_path(path: &Path, base: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(s) => out.push(s),
         }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
     }
 }
 
@@ -754,5 +873,62 @@ mod tests {
         // Invalid names rejected
         assert!(b.create_folder("../evil").is_err());
         assert!(b.create_folder("").is_err());
+    }
+
+    #[test]
+    fn cut_paste_same_directory_is_noop() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("stay.txt"), "hello").unwrap();
+
+        let mut b = Browser::open(dir.path()).unwrap();
+        b.select_only(0);
+        assert_eq!(b.cut_selected(), 1);
+        assert_eq!(b.paste_into_current().unwrap(), 0);
+        assert!(dir.path().join("stay.txt").is_file());
+        assert!(!dir.path().join("stay (copy).txt").exists());
+        assert!(b.clipboard().is_none());
+    }
+
+    #[test]
+    fn cursor_tracks_entry_across_sort_filter_and_clear_selection() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("a.txt"), "1").unwrap();
+        fs::write(dir.path().join("b.txt"), "22").unwrap();
+        fs::write(dir.path().join("c.txt"), "333").unwrap();
+
+        let mut b = Browser::open(dir.path()).unwrap();
+        // Select a.txt (index 0)
+        b.select_only(0);
+        assert_eq!(b.focused_entry().unwrap().name, "a.txt");
+
+        // Reverse sort by Name -> a.txt moves to index 2, cursor should follow it
+        b.set_sort(SortKey::Name);
+        assert_eq!(b.focused_entry().unwrap().name, "a.txt");
+        assert_eq!(b.cursor(), Some(2));
+
+        // Filter out a.txt -> cursor becomes None
+        b.set_filter("b".to_owned());
+        assert_eq!(b.cursor(), None);
+
+        // Select b.txt then clear_selection -> cursor also cleared
+        b.select_only(0);
+        assert_eq!(b.cursor(), Some(0));
+        b.clear_selection();
+        assert_eq!(b.cursor(), None);
+        assert!(b.selected().is_empty());
+    }
+
+    #[test]
+    fn relative_open_and_parent_navigation_normalize_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("child");
+        fs::create_dir(&sub).unwrap();
+
+        let mut b = Browser::open(sub.join("..").join("child")).unwrap();
+        assert_eq!(b.current_dir(), sub.as_path());
+        assert!(!b.breadcrumbs().is_empty());
+
+        b.go_up().unwrap();
+        assert_eq!(b.current_dir(), dir.path());
     }
 }

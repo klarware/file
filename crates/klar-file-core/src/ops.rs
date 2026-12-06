@@ -18,25 +18,57 @@ pub fn validate_entry_name(raw: &str) -> Result<&str, CoreError> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(CoreError::InvalidName(raw.to_owned()));
     }
-    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+    if name.contains('/') || name.contains('\\') || name.chars().any(|c| c <= '\x1f') {
         return Err(CoreError::InvalidName(raw.to_owned()));
     }
     #[cfg(target_os = "windows")]
     if name
         .chars()
         .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        || name.ends_with('.')
+        || is_windows_reserved_name(name)
     {
         return Err(CoreError::InvalidName(raw.to_owned()));
     }
     Ok(name)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Choose a non-colliding destination path in `dir` for `file_name`.
-/// If `dir/foo.txt` exists, returns `dir/foo (copy).txt`, `dir/foo (copy 2).txt`, etc.
-pub fn unique_destination(dir: &Path, file_name: &OsStr) -> PathBuf {
+/// If `dir/foo.txt` exists (including as a broken symlink), returns `dir/foo (copy).txt`, etc.
+pub fn unique_destination(dir: &Path, file_name: &OsStr) -> Result<PathBuf, CoreError> {
     let direct = dir.join(file_name);
-    if !direct.exists() {
-        return direct;
+    if fs::symlink_metadata(&direct).is_err() {
+        return Ok(direct);
     }
     let name_path = Path::new(file_name);
     let stem = name_path
@@ -58,35 +90,113 @@ pub fn unique_destination(dir: &Path, file_name: &OsStr) -> PathBuf {
             None => format!("{stem}{suffix}"),
         };
         let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
         }
     }
-    dir.join(format!("{stem} (copy)"))
+    Err(CoreError::NameCollisionLimit(dir.to_path_buf()))
 }
 
-/// Recursively copy a file or directory from `src` to `dst`, refusing to copy a directory into itself.
-pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), CoreError> {
-    let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    if let Some(dst_parent) = dst.parent() {
-        let dst_parent_canon =
-            fs::canonicalize(dst_parent).unwrap_or_else(|_| dst_parent.to_path_buf());
-        if dst_parent_canon.starts_with(&src_canon) && src.is_dir() {
-            return Err(CoreError::CopyIntoSelf);
-        }
-    }
-
+fn ensure_not_copy_into_self(src: &Path, dst: &Path) -> Result<(), CoreError> {
     let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let Ok(src_canon) = fs::canonicalize(src) else {
+        return Ok(());
+    };
+    let mut ancestor = dst.parent();
+    while let Some(dir) = ancestor {
+        if let Ok(canon) = fs::canonicalize(dir) {
+            if canon.starts_with(&src_canon) {
+                return Err(CoreError::CopyIntoSelf);
+            }
+            break;
+        }
+        ancestor = dir.parent();
+    }
+    Ok(())
+}
+
+/// Recursively copy a file, symlink, or directory from `src` to `dst`,
+/// refusing to copy a directory into itself.
+pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), CoreError> {
+    ensure_not_copy_into_self(src, dst)?;
+    copy_recursive_inner(src, dst)
+}
+
+fn copy_recursive_inner(src: &Path, dst: &Path) -> Result<(), CoreError> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, dst)?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+            if meta.file_type().is_symlink_dir() {
+                symlink_dir(&target, dst)?;
+            } else {
+                symlink_file(&target, dst)?;
+            }
+        }
+        Ok(())
+    } else if meta.is_dir() {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
-            copy_recursive(&child_src, &child_dst)?;
+            copy_recursive_inner(&child_src, &child_dst)?;
         }
+        Ok(())
     } else if meta.is_file() {
         fs::copy(src, dst)?;
+        Ok(())
+    } else {
+        Err(CoreError::UnsupportedFileType(src.to_path_buf()))
+    }
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(18) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
+}
+
+fn remove_entry(path: &Path) -> Result<(), CoreError> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if meta.file_type().is_symlink_dir() {
+            fs::remove_dir(path)?;
+        } else if meta.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(path)?;
+        } else if meta.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
     }
     Ok(())
 }
@@ -96,25 +206,16 @@ pub fn move_entry(src: &Path, dst: &Path) -> Result<(), CoreError> {
     if src == dst {
         return Ok(());
     }
-    let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    if let Some(dst_parent) = dst.parent() {
-        let dst_parent_canon =
-            fs::canonicalize(dst_parent).unwrap_or_else(|_| dst_parent.to_path_buf());
-        if dst_parent_canon.starts_with(&src_canon) && src.is_dir() {
-            return Err(CoreError::CopyIntoSelf);
+    ensure_not_copy_into_self(src, dst)?;
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_error(&err) => {
+            copy_recursive(src, dst)?;
+            remove_entry(src)?;
+            Ok(())
         }
+        Err(err) => Err(err.into()),
     }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
-    }
-    copy_recursive(src, dst)?;
-    let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
-        fs::remove_dir_all(src)?;
-    } else {
-        fs::remove_file(src)?;
-    }
-    Ok(())
 }
 
 /// Move files/directories to the OS Recycle Bin / Trash.
@@ -128,12 +229,7 @@ pub fn trash_entries(paths: &[PathBuf]) -> Result<(), CoreError> {
 /// Permanently delete files/directories from disk.
 pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), CoreError> {
     for path in paths {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.is_dir() {
-            fs::remove_dir_all(path)?;
-        } else {
-            fs::remove_file(path)?;
-        }
+        remove_entry(path)?;
     }
     Ok(())
 }
@@ -150,8 +246,10 @@ pub fn open_with_os(path: &Path) -> Result<(), CoreError> {
 pub fn reveal_in_system_explorer(path: &Path) -> Result<(), CoreError> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        let escaped = path.to_string_lossy().replace('"', "\"\"");
         Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
+            .raw_arg(format!("/select,\"{escaped}\""))
             .spawn()
             .map_err(|source| CoreError::Open {
                 path: path.to_path_buf(),
@@ -190,7 +288,19 @@ pub fn open_terminal_at(dir: &Path) -> Result<(), CoreError> {
             return Ok(());
         }
         Command::new("powershell.exe")
-            .args(["-NoExit", "-Command", "Set-Location -LiteralPath $args[0]"])
+            .arg("-NoExit")
+            .current_dir(dir)
+            .spawn()
+            .map_err(|source| CoreError::Open {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-a", "Terminal"])
             .arg(dir)
             .spawn()
             .map_err(|source| CoreError::Open {
@@ -199,7 +309,7 @@ pub fn open_terminal_at(dir: &Path) -> Result<(), CoreError> {
             })?;
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         for term in [
             "x-terminal-emulator",
@@ -303,4 +413,66 @@ pub fn list_places() -> Vec<Place> {
     }
 
     places
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn validate_entry_name_rejects_control_chars_and_separators() {
+        assert!(validate_entry_name("good.txt").is_ok());
+        assert!(validate_entry_name("").is_err());
+        assert!(validate_entry_name(".").is_err());
+        assert!(validate_entry_name("..").is_err());
+        assert!(validate_entry_name("a/b").is_err());
+        assert!(validate_entry_name("a\\b").is_err());
+        assert!(validate_entry_name("bad\nname").is_err());
+        assert!(validate_entry_name("bad\x00name").is_err());
+        assert!(is_windows_reserved_name("CON"));
+        assert!(is_windows_reserved_name("nul.txt"));
+        assert!(is_windows_reserved_name("com1"));
+        assert!(!is_windows_reserved_name("console.txt"));
+    }
+
+    #[test]
+    fn self_copy_guard_catches_nonexistent_nested_dst() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("folder");
+        fs::create_dir(&src).unwrap();
+        let nested_dst = src.join("a").join("b").join("copy");
+        let err = copy_recursive(&src, &nested_dst).unwrap_err();
+        assert!(matches!(err, CoreError::CopyIntoSelf));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_recursive_preserves_symlinks_and_unique_destination_sees_broken_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir(&src_dir).unwrap();
+        symlink("/nonexistent/target", src_dir.join("broken_link")).unwrap();
+
+        // unique_destination must not collide with broken symlinks
+        let unique = unique_destination(&src_dir, OsStr::new("broken_link")).unwrap();
+        assert_eq!(unique, src_dir.join("broken_link (copy)"));
+
+        // copy_recursive preserves symlinks instead of silently dropping them
+        let dst_dir = dir.path().join("dst");
+        copy_recursive(&src_dir, &dst_dir).unwrap();
+        let copied_link = dst_dir.join("broken_link");
+        assert!(
+            fs::symlink_metadata(&copied_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&copied_link).unwrap(),
+            PathBuf::from("/nonexistent/target")
+        );
+    }
 }

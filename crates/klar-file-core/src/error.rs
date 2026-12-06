@@ -15,6 +15,12 @@ pub enum CoreError {
     #[error("cannot copy or move a directory into itself")]
     CopyIntoSelf,
 
+    #[error("unsupported file type: {0}")]
+    UnsupportedFileType(PathBuf),
+
+    #[error("too many name collisions in '{0}'")]
+    NameCollisionLimit(PathBuf),
+
     #[error("trash error: {0}")]
     Trash(String),
 

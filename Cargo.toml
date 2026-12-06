@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/klar-file-core",
+    "crates/klar-file-gui",
+    "crates/klar-file",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+klar-file-core = { path = "crates/klar-file-core" }
+klar-file-gui = { path = "crates/klar-file-gui" }
+thiserror = "2"
+tempfile = "3"
+open = "5"
+trash = "5"
+arboard = "3"
+iced = { version = "0.13", features = ["canvas"] }
+clap = { version = "4", features = ["derive"] }

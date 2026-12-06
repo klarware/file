@@ -1,0 +1,1395 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use iced::event::{self, Event};
+use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::widget::{
+    button, center, column, container, horizontal_rule, horizontal_space, mouse_area, opaque, row,
+    scrollable, stack, text, text_input, vertical_rule,
+};
+use iced::{
+    Background, Border, Color, Element, Length, Padding, Subscription, Task, Theme, window,
+};
+use klar_file_core::{
+    Browser, ClipboardOp, Place, SortKey, SortOrder, list_places, open_terminal_at, open_with_os,
+    reveal_in_system_explorer,
+};
+
+const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-file-64.rgba");
+const DOUBLE_CLICK_MS: u64 = 400;
+
+// Shared Klarware dark palette
+const BG_MAIN: Color = Color::from_rgb(0.118, 0.122, 0.133); // #1E1F22
+const BG_SIDEBAR: Color = Color::from_rgb(0.137, 0.141, 0.157); // #232428
+const BG_CHROME: Color = Color::from_rgb(0.149, 0.153, 0.169); // #26272B
+const BG_MENU: Color = Color::from_rgb(0.169, 0.176, 0.192); // #2B2D31
+const BG_HOVER: Color = Color::from_rgb(0.235, 0.251, 0.286); // #3C4049
+const BG_SELECTED: Color = Color::from_rgb(0.180, 0.357, 0.600); // #2E5B99
+const BG_DANGER: Color = Color::from_rgb(0.650, 0.220, 0.220);
+const BORDER_SUBTLE: Color = Color::from_rgb(0.220, 0.231, 0.255); // #383B41
+const BORDER_MENU: Color = Color::from_rgb(0.290, 0.306, 0.341); // #4A4E57
+const FG_TEXT: Color = Color::from_rgb(0.902, 0.906, 0.918); // #E6E7EA
+const FG_MUTED: Color = Color::from_rgb(0.600, 0.620, 0.667); // #999EAA
+const FG_FOLDER: Color = Color::from_rgb(0.420, 0.690, 1.000); // #6BB0FF
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    File,
+    Edit,
+    View,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Modal {
+    NewFolder {
+        input: String,
+    },
+    Rename {
+        target: PathBuf,
+        input: String,
+    },
+    ConfirmDelete {
+        paths: Vec<PathBuf>,
+        permanent: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    KeyEvent {
+        key: Key,
+        modified_key: Key,
+        modifiers: Modifiers,
+        captured: bool,
+    },
+    ModifiersChanged(Modifiers),
+    ToggleMenu(MenuKind),
+    HoverMenu(MenuKind),
+    CloseMenu,
+    Navigate(PathBuf),
+    GoBack,
+    GoForward,
+    GoUp,
+    Refresh,
+    StartEditPath,
+    PathInputChanged(String),
+    SubmitPath,
+    CancelEditPath,
+    FocusFilter,
+    FilterChanged(String),
+    ClearFilter,
+    SetSort(SortKey),
+    ToggleHidden,
+    ClickRow(usize),
+    ActivateFocused,
+    OpenTerminal,
+    RevealInExplorer,
+    CopySelected,
+    CutSelected,
+    Paste,
+    CopyPath,
+    SelectAll,
+    OpenNewFolderModal,
+    OpenRenameModal,
+    RequestDelete {
+        permanent: bool,
+    },
+    ModalInputChanged(String),
+    ModalSubmit,
+    ModalCancel,
+    ExitApp,
+}
+
+struct GuiApp {
+    browser: Browser,
+    places: Vec<Place>,
+    modifiers: Modifiers,
+    open_menu: Option<MenuKind>,
+    modal: Option<Modal>,
+    modal_input_id: text_input::Id,
+    editing_path: bool,
+    path_input: String,
+    path_input_id: text_input::Id,
+    filter_input_id: text_input::Id,
+    last_click: Option<(Instant, usize)>,
+    clipboard: Option<arboard::Clipboard>,
+    status_msg: String,
+}
+
+impl GuiApp {
+    fn new(browser: Browser) -> Self {
+        let path_str = browser.current_dir().display().to_string();
+        Self {
+            browser,
+            places: list_places(),
+            modifiers: Modifiers::empty(),
+            open_menu: None,
+            modal: None,
+            modal_input_id: text_input::Id::unique(),
+            editing_path: false,
+            path_input: path_str,
+            path_input_id: text_input::Id::unique(),
+            filter_input_id: text_input::Id::unique(),
+            last_click: None,
+            clipboard: arboard::Clipboard::new().ok(),
+            status_msg: String::new(),
+        }
+    }
+
+    fn title(&self) -> String {
+        let dir = self
+            .browser
+            .current_dir()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.browser.current_dir().display().to_string());
+        format!("{dir} — Klar File")
+    }
+
+    fn sync_path_input(&mut self) {
+        self.path_input = self.browser.current_dir().display().to_string();
+        self.editing_path = false;
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match &message {
+            Message::ToggleMenu(_)
+            | Message::HoverMenu(_)
+            | Message::CloseMenu
+            | Message::ModifiersChanged(_)
+            | Message::KeyEvent { .. } => {}
+            _ => {
+                self.open_menu = None;
+                self.status_msg.clear();
+            }
+        }
+
+        match message {
+            Message::ModifiersChanged(mods) => {
+                self.modifiers = mods;
+            }
+            Message::ToggleMenu(kind) => {
+                self.open_menu = if self.open_menu == Some(kind) {
+                    None
+                } else {
+                    Some(kind)
+                };
+            }
+            Message::HoverMenu(kind) => {
+                if self.open_menu.is_some() {
+                    self.open_menu = Some(kind);
+                }
+            }
+            Message::CloseMenu => {
+                self.open_menu = None;
+            }
+            Message::Navigate(path) => match self.browser.navigate(&path) {
+                Ok(()) => self.sync_path_input(),
+                Err(e) => self.status_msg = format!("Cannot open '{}': {e}", path.display()),
+            },
+            Message::GoBack => {
+                if let Err(e) = self.browser.go_back() {
+                    self.status_msg = format!("Back failed: {e}");
+                } else {
+                    self.sync_path_input();
+                }
+            }
+            Message::GoForward => {
+                if let Err(e) = self.browser.go_forward() {
+                    self.status_msg = format!("Forward failed: {e}");
+                } else {
+                    self.sync_path_input();
+                }
+            }
+            Message::GoUp => {
+                if let Err(e) = self.browser.go_up() {
+                    self.status_msg = format!("Up failed: {e}");
+                } else {
+                    self.sync_path_input();
+                }
+            }
+            Message::Refresh => {
+                self.places = list_places();
+                if let Err(e) = self.browser.refresh() {
+                    self.status_msg = format!("Refresh failed: {e}");
+                } else {
+                    self.status_msg = "Refreshed".to_owned();
+                }
+            }
+            Message::StartEditPath => {
+                self.editing_path = true;
+                self.path_input = self.browser.current_dir().display().to_string();
+                return text_input::focus(self.path_input_id.clone());
+            }
+            Message::PathInputChanged(val) => {
+                self.path_input = val;
+            }
+            Message::SubmitPath => {
+                let target = PathBuf::from(self.path_input.trim());
+                if target.is_dir() {
+                    return self.update(Message::Navigate(target));
+                } else if target.is_file() {
+                    if let Err(e) = open_with_os(&target) {
+                        self.status_msg = format!("Open failed: {e}");
+                    }
+                    self.sync_path_input();
+                } else {
+                    self.status_msg = format!("Path not found: {}", target.display());
+                }
+            }
+            Message::CancelEditPath => {
+                self.sync_path_input();
+            }
+            Message::FocusFilter => {
+                return text_input::focus(self.filter_input_id.clone());
+            }
+            Message::FilterChanged(q) => {
+                self.browser.set_filter(q);
+            }
+            Message::ClearFilter => {
+                self.browser.set_filter(String::new());
+            }
+            Message::SetSort(key) => {
+                self.browser.set_sort(key);
+            }
+            Message::ToggleHidden => {
+                self.browser.toggle_hidden();
+            }
+            Message::ClickRow(idx) => {
+                self.editing_path = false;
+                if self.modifiers.shift() {
+                    self.browser.extend_select(idx);
+                    self.last_click = None;
+                } else if self.modifiers.command() {
+                    self.browser.toggle_select(idx);
+                    self.last_click = None;
+                } else {
+                    let now = Instant::now();
+                    let is_double = self.last_click.is_some_and(|(t, prev_idx)| {
+                        prev_idx == idx
+                            && now.duration_since(t) <= Duration::from_millis(DOUBLE_CLICK_MS)
+                    });
+                    self.browser.select_only(idx);
+                    if is_double {
+                        self.last_click = None;
+                        return self.update(Message::ActivateFocused);
+                    }
+                    self.last_click = Some((now, idx));
+                }
+            }
+            Message::ActivateFocused => {
+                if let Some(entry) = self.browser.focused_entry().cloned() {
+                    if entry.is_dir() {
+                        return self.update(Message::Navigate(entry.path));
+                    } else if let Err(e) = open_with_os(&entry.path) {
+                        self.status_msg = format!("Open failed: {e}");
+                    }
+                }
+            }
+            Message::OpenTerminal => {
+                if let Err(e) = open_terminal_at(self.browser.current_dir()) {
+                    self.status_msg = format!("Terminal failed: {e}");
+                }
+            }
+            Message::RevealInExplorer => {
+                let target = self
+                    .browser
+                    .focused_entry()
+                    .map(|e| e.path.clone())
+                    .unwrap_or_else(|| self.browser.current_dir().to_path_buf());
+                if let Err(e) = reveal_in_system_explorer(&target) {
+                    self.status_msg = format!("Reveal failed: {e}");
+                }
+            }
+            Message::CopySelected => {
+                let n = self.browser.copy_selected();
+                if n > 0 {
+                    self.status_msg = format!("Copied {n} item(s)");
+                }
+            }
+            Message::CutSelected => {
+                let n = self.browser.cut_selected();
+                if n > 0 {
+                    self.status_msg = format!("Cut {n} item(s)");
+                }
+            }
+            Message::Paste => match self.browser.paste_into_current() {
+                Ok(n) if n > 0 => self.status_msg = format!("Pasted {n} item(s)"),
+                Ok(_) => {}
+                Err(e) => self.status_msg = format!("Paste failed: {e}"),
+            },
+            Message::CopyPath => {
+                let paths = self.browser.selected_paths();
+                let text = if paths.is_empty() {
+                    self.browser.current_dir().display().to_string()
+                } else {
+                    paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                if let Some(cb) = self.clipboard.as_mut() {
+                    let _ = cb.set_text(text);
+                    self.status_msg = "Path copied to clipboard".to_owned();
+                }
+            }
+            Message::SelectAll => {
+                self.browser.select_all();
+            }
+            Message::OpenNewFolderModal => {
+                self.modal = Some(Modal::NewFolder {
+                    input: "New Folder".to_owned(),
+                });
+                return text_input::focus(self.modal_input_id.clone());
+            }
+            Message::OpenRenameModal => {
+                if let Some(entry) = self.browser.focused_entry().cloned() {
+                    self.modal = Some(Modal::Rename {
+                        target: entry.path,
+                        input: entry.name,
+                    });
+                    return text_input::focus(self.modal_input_id.clone());
+                }
+            }
+            Message::RequestDelete { permanent } => {
+                let paths = self.browser.selected_paths();
+                if !paths.is_empty() {
+                    self.modal = Some(Modal::ConfirmDelete { paths, permanent });
+                }
+            }
+            Message::ModalInputChanged(val) => match &mut self.modal {
+                Some(Modal::NewFolder { input }) | Some(Modal::Rename { input, .. }) => {
+                    *input = val;
+                }
+                _ => {}
+            },
+            Message::ModalSubmit => {
+                let Some(modal) = self.modal.take() else {
+                    return Task::none();
+                };
+                match modal {
+                    Modal::NewFolder { input } => match self.browser.create_folder(&input) {
+                        Ok(_) => self.status_msg = format!("Created folder '{input}'"),
+                        Err(e) => self.status_msg = format!("Create folder failed: {e}"),
+                    },
+                    Modal::Rename { target, input } => {
+                        match self.browser.rename_path(&target, &input) {
+                            Ok(_) => self.status_msg = format!("Renamed to '{input}'"),
+                            Err(e) => self.status_msg = format!("Rename failed: {e}"),
+                        }
+                    }
+                    Modal::ConfirmDelete { permanent, .. } => {
+                        let res = if permanent {
+                            self.browser.delete_selected_permanently()
+                        } else {
+                            self.browser.trash_selected()
+                        };
+                        match res {
+                            Ok(n) => {
+                                self.status_msg = if permanent {
+                                    format!("Permanently deleted {n} item(s)")
+                                } else {
+                                    format!("Moved {n} item(s) to Trash")
+                                };
+                            }
+                            Err(e) => self.status_msg = format!("Delete failed: {e}"),
+                        }
+                    }
+                }
+            }
+            Message::ModalCancel => {
+                self.modal = None;
+            }
+            Message::ExitApp => return iced::exit(),
+            Message::KeyEvent {
+                key,
+                modified_key,
+                modifiers,
+                captured,
+            } => {
+                self.modifiers = modifiers;
+                return self.handle_key(key, modified_key, modifiers, captured);
+            }
+        }
+        Task::none()
+    }
+
+    fn handle_key(
+        &mut self,
+        key: Key,
+        modified_key: Key,
+        modifiers: Modifiers,
+        captured: bool,
+    ) -> Task<Message> {
+        if let Some(modal) = &self.modal {
+            if let Key::Named(Named::Escape) = key {
+                return self.update(Message::ModalCancel);
+            }
+            if matches!(modal, Modal::ConfirmDelete { .. })
+                && let Key::Named(Named::Enter) = key
+            {
+                return self.update(Message::ModalSubmit);
+            }
+            return Task::none();
+        }
+
+        let cmd_mod = modifiers.command();
+        let shift = modifiers.shift();
+        let alt = modifiers.alt();
+
+        let logical_char = |k: &Key| -> Option<char> {
+            let Key::Character(s) = k else {
+                return None;
+            };
+            let mut chars = s.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            if ('\x01'..='\x1a').contains(&ch) {
+                Some(((ch as u8) - 1 + b'a') as char)
+            } else {
+                Some(ch.to_ascii_lowercase())
+            }
+        };
+
+        let is_char = |target: char| -> bool {
+            let t = target.to_ascii_lowercase();
+            logical_char(&key) == Some(t) || logical_char(&modified_key) == Some(t)
+        };
+
+        // Escape priority: menu -> path edit -> filter -> selection
+        if let Key::Named(Named::Escape) = key {
+            if self.open_menu.is_some() {
+                self.open_menu = None;
+                return Task::none();
+            }
+            if self.editing_path {
+                return self.update(Message::CancelEditPath);
+            }
+            if !self.browser.filter().is_empty() {
+                return self.update(Message::ClearFilter);
+            }
+            self.browser.clear_selection();
+            return Task::none();
+        }
+
+        // Alt navigation & menu shortcuts
+        if alt && !cmd_mod {
+            match key {
+                Key::Named(Named::ArrowLeft) => return self.update(Message::GoBack),
+                Key::Named(Named::ArrowRight) => return self.update(Message::GoForward),
+                Key::Named(Named::ArrowUp) => return self.update(Message::GoUp),
+                _ => {
+                    if is_char('f') {
+                        return self.update(Message::ToggleMenu(MenuKind::File));
+                    }
+                    if is_char('e') {
+                        return self.update(Message::ToggleMenu(MenuKind::Edit));
+                    }
+                    if is_char('v') {
+                        return self.update(Message::ToggleMenu(MenuKind::View));
+                    }
+                }
+            }
+        }
+
+        // Global Ctrl/Cmd shortcuts
+        if cmd_mod && !alt {
+            if is_char('l') {
+                return self.update(Message::StartEditPath);
+            }
+            if is_char('f') {
+                return self.update(Message::FocusFilter);
+            }
+            if is_char('q') {
+                return self.update(Message::ExitApp);
+            }
+            if is_char('h') {
+                return self.update(Message::ToggleHidden);
+            }
+            if is_char('t') {
+                return self.update(Message::OpenTerminal);
+            }
+            if shift && is_char('n') {
+                return self.update(Message::OpenNewFolderModal);
+            }
+            if shift && is_char('c') {
+                return self.update(Message::CopyPath);
+            }
+        }
+
+        if let Key::Named(Named::F5) = key {
+            return self.update(Message::Refresh);
+        }
+
+        if captured || self.editing_path {
+            return Task::none();
+        }
+
+        // List-level Ctrl shortcuts
+        if cmd_mod && !alt {
+            if is_char('a') {
+                return self.update(Message::SelectAll);
+            }
+            if is_char('c') {
+                return self.update(Message::CopySelected);
+            }
+            if is_char('x') {
+                return self.update(Message::CutSelected);
+            }
+            if is_char('v') {
+                return self.update(Message::Paste);
+            }
+        }
+
+        if !cmd_mod && !alt {
+            match key {
+                Key::Named(Named::ArrowDown) => {
+                    self.open_menu = None;
+                    self.browser.move_cursor(1, shift);
+                }
+                Key::Named(Named::ArrowUp) => {
+                    self.open_menu = None;
+                    self.browser.move_cursor(-1, shift);
+                }
+                Key::Named(Named::PageDown) => {
+                    self.open_menu = None;
+                    self.browser.move_cursor(15, shift);
+                }
+                Key::Named(Named::PageUp) => {
+                    self.open_menu = None;
+                    self.browser.move_cursor(-15, shift);
+                }
+                Key::Named(Named::Home) => {
+                    self.open_menu = None;
+                    if !self.browser.entries().is_empty() {
+                        if shift {
+                            self.browser.extend_select(0);
+                        } else {
+                            self.browser.select_only(0);
+                        }
+                    }
+                }
+                Key::Named(Named::End) => {
+                    self.open_menu = None;
+                    if !self.browser.entries().is_empty() {
+                        let last = self.browser.entries().len() - 1;
+                        if shift {
+                            self.browser.extend_select(last);
+                        } else {
+                            self.browser.select_only(last);
+                        }
+                    }
+                }
+                Key::Named(Named::Enter) => return self.update(Message::ActivateFocused),
+                Key::Named(Named::Backspace) => return self.update(Message::GoUp),
+                Key::Named(Named::F2) => return self.update(Message::OpenRenameModal),
+                Key::Named(Named::Delete) => {
+                    return self.update(Message::RequestDelete { permanent: shift });
+                }
+                _ => {}
+            }
+        }
+
+        Task::none()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        event::listen_with(|evt, status, _id| match evt {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                modifiers,
+                ..
+            }) => Some(Message::KeyEvent {
+                key,
+                modified_key,
+                modifiers,
+                captured: status == event::Status::Captured,
+            }),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+                Some(Message::ModifiersChanged(mods))
+            }
+            _ => None,
+        })
+    }
+
+    fn menu_bar_button(&self, label: &'static str, kind: MenuKind) -> Element<'_, Message> {
+        let active = self.open_menu == Some(kind);
+        let btn = button(text(label).size(12))
+            .padding([3, 10])
+            .style(move |_theme, status| {
+                let bg = if active {
+                    BG_HOVER
+                } else {
+                    match status {
+                        button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                        _ => Color::TRANSPARENT,
+                    }
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: FG_TEXT,
+                    border: Border::default(),
+                    ..button::Style::default()
+                }
+            })
+            .on_press(Message::ToggleMenu(kind));
+
+        mouse_area(btn).on_enter(Message::HoverMenu(kind)).into()
+    }
+
+    fn menu_dropdown(&self, kind: MenuKind) -> Element<'_, Message> {
+        let (left_offset, items): (f32, Vec<Element<'_, Message>>) = match kind {
+            MenuKind::File => (
+                4.0,
+                vec![
+                    menu_item("New Folder...", "Ctrl+Shift+N", Message::OpenNewFolderModal),
+                    menu_divider(),
+                    menu_item("Open in Terminal", "Ctrl+T", Message::OpenTerminal),
+                    menu_item("Open in System Explorer", "", Message::RevealInExplorer),
+                    menu_item("Refresh", "F5", Message::Refresh),
+                    menu_divider(),
+                    menu_item("Exit", "Ctrl+Q", Message::ExitApp),
+                ],
+            ),
+            MenuKind::Edit => (
+                44.0,
+                vec![
+                    menu_item("Copy", "Ctrl+C", Message::CopySelected),
+                    menu_item("Cut", "Ctrl+X", Message::CutSelected),
+                    menu_item("Paste", "Ctrl+V", Message::Paste),
+                    menu_item("Copy Path", "Ctrl+Shift+C", Message::CopyPath),
+                    menu_divider(),
+                    menu_item("Rename...", "F2", Message::OpenRenameModal),
+                    menu_item("Select All", "Ctrl+A", Message::SelectAll),
+                    menu_divider(),
+                    menu_item(
+                        "Move to Trash",
+                        "Del",
+                        Message::RequestDelete { permanent: false },
+                    ),
+                    menu_item(
+                        "Delete Permanently",
+                        "Shift+Del",
+                        Message::RequestDelete { permanent: true },
+                    ),
+                ],
+            ),
+            MenuKind::View => (
+                86.0,
+                vec![
+                    menu_item(
+                        if self.browser.show_hidden() {
+                            "✓ Show Hidden Files"
+                        } else {
+                            "   Show Hidden Files"
+                        },
+                        "Ctrl+H",
+                        Message::ToggleHidden,
+                    ),
+                    menu_item("Filter...", "Ctrl+F", Message::FocusFilter),
+                    menu_item("Edit Path", "Ctrl+L", Message::StartEditPath),
+                    menu_divider(),
+                    menu_item("Sort by Name", "", Message::SetSort(SortKey::Name)),
+                    menu_item("Sort by Type", "", Message::SetSort(SortKey::Type)),
+                    menu_item("Sort by Size", "", Message::SetSort(SortKey::Size)),
+                    menu_item("Sort by Modified", "", Message::SetSort(SortKey::Modified)),
+                ],
+            ),
+        };
+
+        let panel = container(column(items).spacing(1))
+            .width(Length::Fixed(230.0))
+            .padding(Padding::from([4, 4]))
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(BG_MENU)),
+                border: Border {
+                    color: BORDER_MENU,
+                    width: 1.0,
+                    radius: 3.0.into(),
+                },
+                ..container::Style::default()
+            });
+
+        let backdrop = mouse_area(
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::CloseMenu);
+
+        let positioned = container(opaque(panel))
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: left_offset,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        stack![backdrop, positioned].into()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let menu_bar = container(
+            row![
+                self.menu_bar_button("File", MenuKind::File),
+                self.menu_bar_button("Edit", MenuKind::Edit),
+                self.menu_bar_button("View", MenuKind::View),
+                horizontal_space(),
+                text(&self.status_msg).size(11).color(FG_MUTED),
+            ]
+            .spacing(2)
+            .padding([2, 6]),
+        )
+        .width(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(BG_CHROME)),
+            ..container::Style::default()
+        });
+
+        // Navigation + breadcrumbs / path input + filter bar
+        let back_btn = nav_button("←", self.browser.can_go_back(), Message::GoBack);
+        let fwd_btn = nav_button("→", self.browser.can_go_forward(), Message::GoForward);
+        let up_btn = nav_button("↑", true, Message::GoUp);
+        let refresh_btn = nav_button("↻", true, Message::Refresh);
+
+        let address_widget: Element<'_, Message> = if self.editing_path {
+            text_input("Path...", &self.path_input)
+                .id(self.path_input_id.clone())
+                .on_input(Message::PathInputChanged)
+                .on_submit(Message::SubmitPath)
+                .padding([3, 6])
+                .size(12)
+                .width(Length::Fill)
+                .into()
+        } else {
+            let mut crumb_row = row![].spacing(2);
+            let crumbs = self.browser.breadcrumbs();
+            for (i, (label, path)) in crumbs.into_iter().enumerate() {
+                if i > 0 {
+                    crumb_row = crumb_row.push(text("›").size(12).color(FG_MUTED));
+                }
+                crumb_row = crumb_row.push(
+                    button(text(label).size(12).color(FG_TEXT))
+                        .padding([2, 6])
+                        .style(|_theme, status| {
+                            let bg = match status {
+                                button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                                _ => Color::TRANSPARENT,
+                            };
+                            button::Style {
+                                background: Some(Background::Color(bg)),
+                                text_color: FG_TEXT,
+                                border: Border {
+                                    radius: 2.0.into(),
+                                    ..Border::default()
+                                },
+                                ..button::Style::default()
+                            }
+                        })
+                        .on_press(Message::Navigate(path)),
+                );
+            }
+            let bar = container(row![crumb_row, horizontal_space()].width(Length::Fill))
+                .padding([1, 4])
+                .width(Length::Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(BG_MAIN)),
+                    border: Border {
+                        color: BORDER_SUBTLE,
+                        width: 1.0,
+                        radius: 2.0.into(),
+                    },
+                    ..container::Style::default()
+                });
+            mouse_area(bar).on_press(Message::StartEditPath).into()
+        };
+
+        let filter_box = text_input("Filter...", self.browser.filter())
+            .id(self.filter_input_id.clone())
+            .on_input(Message::FilterChanged)
+            .padding([3, 6])
+            .size(12)
+            .width(Length::Fixed(180.0));
+
+        let nav_bar = container(
+            row![
+                back_btn,
+                fwd_btn,
+                up_btn,
+                refresh_btn,
+                address_widget,
+                filter_box,
+            ]
+            .spacing(4)
+            .padding([4, 8]),
+        )
+        .width(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(BG_CHROME)),
+            ..container::Style::default()
+        });
+
+        // Sidebar: Quick Access + Drives
+        let mut sidebar_items: Vec<Element<'_, Message>> = Vec::new();
+        sidebar_items.push(
+            container(text("PLACES").size(10).color(FG_MUTED))
+                .padding([6, 10])
+                .into(),
+        );
+        let mut added_drives_hdr = false;
+        for place in &self.places {
+            if place.is_drive && !added_drives_hdr {
+                added_drives_hdr = true;
+                sidebar_items.push(container(horizontal_rule(1)).padding([4, 8]).into());
+                sidebar_items.push(
+                    container(text("DRIVES").size(10).color(FG_MUTED))
+                        .padding([4, 10])
+                        .into(),
+                );
+            }
+            let active = self.browser.current_dir() == place.path.as_path();
+            sidebar_items.push(
+                button(text(&place.label).size(12).color(FG_TEXT))
+                    .width(Length::Fill)
+                    .padding([4, 10])
+                    .style(move |_theme, status| {
+                        let bg = if active {
+                            BG_SELECTED
+                        } else {
+                            match status {
+                                button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                                _ => Color::TRANSPARENT,
+                            }
+                        };
+                        button::Style {
+                            background: Some(Background::Color(bg)),
+                            text_color: FG_TEXT,
+                            border: Border {
+                                radius: 2.0.into(),
+                                ..Border::default()
+                            },
+                            ..button::Style::default()
+                        }
+                    })
+                    .on_press(Message::Navigate(place.path.clone()))
+                    .into(),
+            );
+        }
+
+        let sidebar = container(scrollable(column(sidebar_items).spacing(1).padding([2, 4])))
+            .width(Length::Fixed(175.0))
+            .height(Length::Fill)
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(BG_SIDEBAR)),
+                ..container::Style::default()
+            });
+
+        // Column header bar
+        let sort_arrow = |k: SortKey| -> &'static str {
+            if self.browser.sort_key() == k {
+                match self.browser.sort_order() {
+                    SortOrder::Asc => " ▲",
+                    SortOrder::Desc => " ▼",
+                }
+            } else {
+                ""
+            }
+        };
+
+        let header_bar = container(
+            row![
+                col_header(
+                    format!("Name{}", sort_arrow(SortKey::Name)),
+                    Length::FillPortion(6),
+                    SortKey::Name,
+                ),
+                col_header(
+                    format!("Type{}", sort_arrow(SortKey::Type)),
+                    Length::FillPortion(2),
+                    SortKey::Type,
+                ),
+                col_header(
+                    format!("Size{}", sort_arrow(SortKey::Size)),
+                    Length::FillPortion(2),
+                    SortKey::Size,
+                ),
+            ]
+            .padding([3, 8]),
+        )
+        .width(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(BG_CHROME)),
+            ..container::Style::default()
+        });
+
+        // File rows
+        let cut_set: Option<&[PathBuf]> = self
+            .browser
+            .clipboard()
+            .filter(|c| c.op == ClipboardOp::Cut)
+            .map(|c| c.paths.as_slice());
+
+        let mut list_rows: Vec<Element<'_, Message>> =
+            Vec::with_capacity(self.browser.entries().len());
+        for (idx, entry) in self.browser.entries().iter().enumerate() {
+            let is_sel = self.browser.selected().contains(&entry.path);
+            let is_cut = cut_set.is_some_and(|paths| paths.contains(&entry.path));
+            let badge = if entry.is_dir() { "▸" } else { "·" };
+            let badge_color = if entry.is_dir() { FG_FOLDER } else { FG_MUTED };
+            let name_color = if is_cut || entry.is_hidden {
+                FG_MUTED
+            } else {
+                FG_TEXT
+            };
+            let size_str = if entry.is_dir() {
+                String::new()
+            } else {
+                format_bytes(entry.size)
+            };
+
+            let row_content = row![
+                row![
+                    text(badge)
+                        .size(12)
+                        .color(badge_color)
+                        .width(Length::Fixed(14.0)),
+                    text(&entry.name).size(12).color(name_color),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(6)),
+                text(entry.type_label())
+                    .size(11)
+                    .color(FG_MUTED)
+                    .width(Length::FillPortion(2)),
+                text(size_str)
+                    .size(11)
+                    .color(FG_MUTED)
+                    .width(Length::FillPortion(2)),
+            ]
+            .padding([3, 8])
+            .width(Length::Fill);
+
+            list_rows.push(
+                button(row_content)
+                    .width(Length::Fill)
+                    .padding(0)
+                    .style(move |_theme, status| {
+                        let bg = if is_sel {
+                            BG_SELECTED
+                        } else {
+                            match status {
+                                button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                                _ => {
+                                    if idx.is_multiple_of(2) {
+                                        BG_MAIN
+                                    } else {
+                                        Color::from_rgb(0.128, 0.132, 0.145)
+                                    }
+                                }
+                            }
+                        };
+                        button::Style {
+                            background: Some(Background::Color(bg)),
+                            text_color: FG_TEXT,
+                            border: Border::default(),
+                            ..button::Style::default()
+                        }
+                    })
+                    .on_press(Message::ClickRow(idx))
+                    .into(),
+            );
+        }
+
+        let file_pane_body: Element<'_, Message> = if list_rows.is_empty() {
+            container(center(text("Folder is empty").size(13).color(FG_MUTED)))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(BG_MAIN)),
+                    ..container::Style::default()
+                })
+                .into()
+        } else {
+            container(scrollable(column(list_rows).spacing(0)))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(BG_MAIN)),
+                    ..container::Style::default()
+                })
+                .into()
+        };
+
+        let main_pane = column![header_bar, horizontal_rule(1), file_pane_body]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        let split_body = row![sidebar, vertical_rule(1), main_pane]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        let body: Element<'_, Message> = if let Some(kind) = self.open_menu {
+            stack![split_body, self.menu_dropdown(kind)].into()
+        } else {
+            split_body.into()
+        };
+
+        // Status bar
+        let total = self.browser.entries().len();
+        let sel_paths = self.browser.selected_paths();
+        let sel_count = sel_paths.len();
+        let sel_bytes: u64 = self
+            .browser
+            .entries()
+            .iter()
+            .filter(|e| !e.is_dir() && self.browser.selected().contains(&e.path))
+            .map(|e| e.size)
+            .sum();
+
+        let left_status = if sel_count > 0 {
+            format!(
+                "{total} items   |   {sel_count} selected ({})",
+                format_bytes(sel_bytes)
+            )
+        } else {
+            format!("{total} items")
+        };
+
+        let right_status = match self.browser.clipboard() {
+            Some(c) => {
+                let verb = match c.op {
+                    ClipboardOp::Copy => "copied",
+                    ClipboardOp::Cut => "cut",
+                };
+                format!("Clipboard: {} {verb}", c.paths.len())
+            }
+            None => String::new(),
+        };
+
+        let status_bar = container(
+            row![
+                text(left_status).size(11).color(FG_MUTED),
+                horizontal_space(),
+                text(right_status).size(11).color(FG_MUTED),
+            ]
+            .padding([3, 10]),
+        )
+        .width(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(BG_CHROME)),
+            ..container::Style::default()
+        });
+
+        let base = column![
+            menu_bar,
+            horizontal_rule(1),
+            nav_bar,
+            horizontal_rule(1),
+            body,
+            horizontal_rule(1),
+            status_bar
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        if let Some(modal) = &self.modal {
+            stack![base, self.modal_overlay(modal)].into()
+        } else {
+            base.into()
+        }
+    }
+
+    fn modal_overlay<'a>(&'a self, modal: &'a Modal) -> Element<'a, Message> {
+        let dialog_content: Element<'a, Message> = match modal {
+            Modal::NewFolder { input } => column![
+                text("New Folder").size(15).color(FG_TEXT),
+                text_input("Folder name", input)
+                    .id(self.modal_input_id.clone())
+                    .on_input(Message::ModalInputChanged)
+                    .on_submit(Message::ModalSubmit)
+                    .padding([5, 8])
+                    .size(13),
+                row![
+                    horizontal_space(),
+                    action_button("Create", BG_SELECTED, Message::ModalSubmit),
+                    action_button("Cancel", BG_CHROME, Message::ModalCancel),
+                ]
+                .spacing(6),
+            ]
+            .spacing(12)
+            .padding(18)
+            .into(),
+            Modal::Rename { input, .. } => column![
+                text("Rename").size(15).color(FG_TEXT),
+                text_input("New name", input)
+                    .id(self.modal_input_id.clone())
+                    .on_input(Message::ModalInputChanged)
+                    .on_submit(Message::ModalSubmit)
+                    .padding([5, 8])
+                    .size(13),
+                row![
+                    horizontal_space(),
+                    action_button("Rename", BG_SELECTED, Message::ModalSubmit),
+                    action_button("Cancel", BG_CHROME, Message::ModalCancel),
+                ]
+                .spacing(6),
+            ]
+            .spacing(12)
+            .padding(18)
+            .into(),
+            Modal::ConfirmDelete { paths, permanent } => {
+                let title = if *permanent {
+                    "Delete Permanently"
+                } else {
+                    "Move to Trash"
+                };
+                let msg = if paths.len() == 1 {
+                    let name = paths[0]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| paths[0].display().to_string());
+                    if *permanent {
+                        format!("Permanently delete '{name}'? This cannot be undone.")
+                    } else {
+                        format!("Move '{name}' to the Recycle Bin / Trash?")
+                    }
+                } else if *permanent {
+                    format!(
+                        "Permanently delete {} items? This cannot be undone.",
+                        paths.len()
+                    )
+                } else {
+                    format!("Move {} items to the Recycle Bin / Trash?", paths.len())
+                };
+                let confirm_color = if *permanent { BG_DANGER } else { BG_SELECTED };
+                let confirm_label = if *permanent {
+                    "Delete"
+                } else {
+                    "Move to Trash"
+                };
+                column![
+                    text(title).size(15).color(FG_TEXT),
+                    text(msg).size(13).color(FG_MUTED),
+                    row![
+                        horizontal_space(),
+                        action_button(confirm_label, confirm_color, Message::ModalSubmit),
+                        action_button("Cancel", BG_CHROME, Message::ModalCancel),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(14)
+                .padding(18)
+                .into()
+            }
+        };
+
+        let card = container(dialog_content)
+            .width(Length::Fixed(380.0))
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(BG_MENU)),
+                border: Border {
+                    color: BORDER_MENU,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            });
+
+        let backdrop = mouse_area(
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(Color {
+                        a: 0.55,
+                        ..Color::BLACK
+                    })),
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::ModalCancel);
+
+        opaque(stack![backdrop, center(opaque(card))])
+    }
+}
+
+fn nav_button<'a>(label: &'a str, enabled: bool, msg: Message) -> Element<'a, Message> {
+    let mut b = button(text(label).size(13).color(if enabled {
+        FG_TEXT
+    } else {
+        Color::from_rgb(0.38, 0.40, 0.44)
+    }))
+    .padding([2, 8])
+    .style(|_theme, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+            _ => BG_CHROME,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: FG_TEXT,
+            border: Border {
+                color: BORDER_SUBTLE,
+                width: 1.0,
+                radius: 2.0.into(),
+            },
+            ..button::Style::default()
+        }
+    });
+    if enabled {
+        b = b.on_press(msg);
+    }
+    b.into()
+}
+
+fn col_header<'a>(label: String, width: Length, key: SortKey) -> Element<'a, Message> {
+    button(text(label).size(11).color(FG_MUTED))
+        .width(width)
+        .padding([2, 4])
+        .style(|_theme, status| {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                _ => Color::TRANSPARENT,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: FG_MUTED,
+                border: Border::default(),
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::SetSort(key))
+        .into()
+}
+
+fn menu_item<'a>(label: &'a str, shortcut: &'a str, msg: Message) -> Element<'a, Message> {
+    button(
+        row![
+            text(label).size(12).color(FG_TEXT),
+            horizontal_space(),
+            text(shortcut).size(11).color(FG_MUTED),
+        ]
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([4, 10])
+    .style(|_theme, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: FG_TEXT,
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(msg)
+    .into()
+}
+
+fn menu_divider<'a>() -> Element<'a, Message> {
+    container(horizontal_rule(1)).padding([3, 6]).into()
+}
+
+fn action_button<'a>(label: &'a str, bg_color: Color, msg: Message) -> Element<'a, Message> {
+    button(text(label).size(12).color(FG_TEXT))
+        .padding([4, 12])
+        .style(move |_theme, status| {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                _ => bg_color,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: FG_TEXT,
+                border: Border {
+                    color: BORDER_SUBTLE,
+                    width: 1.0,
+                    radius: 2.0.into(),
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press(msg)
+        .into()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Launch the cross-platform `iced` GUI frontend.
+pub fn run(browser: Browser) -> iced::Result {
+    let initial = GuiApp::new(browser);
+    let icon = window::icon::from_rgba(ICON_RGBA_64.to_vec(), 64, 64).ok();
+    iced::application(GuiApp::title, GuiApp::update, GuiApp::view)
+        .subscription(GuiApp::subscription)
+        .theme(|_| Theme::Dark)
+        .window(window::Settings {
+            icon,
+            ..window::Settings::default()
+        })
+        .run_with(move || (initial, Task::none()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn test_app(dir: &std::path::Path) -> GuiApp {
+        let mut app = GuiApp::new(Browser::open(dir).unwrap());
+        app.clipboard = None;
+        app
+    }
+
+    #[test]
+    fn menu_toggle_escape_and_mkdir_modal_work() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("a.txt"), "hi").unwrap();
+        let mut app = test_app(dir.path());
+
+        // Alt+F opens File menu, Esc closes it
+        let _ = app.update(Message::KeyEvent {
+            key: Key::Character("f".into()),
+            modified_key: Key::Character("f".into()),
+            modifiers: Modifiers::ALT,
+            captured: false,
+        });
+        assert_eq!(app.open_menu, Some(MenuKind::File));
+
+        let _ = app.update(Message::KeyEvent {
+            key: Key::Named(Named::Escape),
+            modified_key: Key::Named(Named::Escape),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        assert_eq!(app.open_menu, None);
+
+        // New folder modal creates folder cleanly
+        let _ = app.update(Message::OpenNewFolderModal);
+        let _ = app.update(Message::ModalInputChanged("photos".to_owned()));
+        let _ = app.update(Message::ModalSubmit);
+        assert!(dir.path().join("photos").is_dir());
+    }
+}

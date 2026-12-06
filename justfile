@@ -1,0 +1,28 @@
+default:
+    @just --list
+
+fmt:
+    cargo fmt --all
+
+build:
+    cargo build --workspace --all-targets
+
+build-win:
+    cargo build -p klar-file --target x86_64-pc-windows-gnu
+
+run *args:
+    cargo run -p klar-file -- {{args}}
+
+run-win *args: build-win
+    ./target/x86_64-pc-windows-gnu/debug/klar-file.exe {{args}}
+
+test:
+    cargo test --workspace --all-targets -- -q
+
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+check:
+    cargo fmt --all --check
+    just lint
+    just test

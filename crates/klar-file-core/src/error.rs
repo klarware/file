@@ -1,0 +1,27 @@
+use std::path::PathBuf;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("invalid name '{0}'")]
+    InvalidName(String),
+
+    #[error("already exists: {0}")]
+    AlreadyExists(PathBuf),
+
+    #[error("cannot copy or move a directory into itself")]
+    CopyIntoSelf,
+
+    #[error("trash error: {0}")]
+    Trash(String),
+
+    #[error("failed to open '{path}': {source}")]
+    Open {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}

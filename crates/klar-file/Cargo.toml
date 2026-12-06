@@ -1,0 +1,15 @@
+[package]
+name = "klar-file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Klar File — clean, fast, cross-platform file manager"
+
+[[bin]]
+name = "klar-file"
+path = "src/main.rs"
+
+[dependencies]
+klar-file-core.workspace = true
+klar-file-gui.workspace = true
+clap.workspace = true

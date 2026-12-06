@@ -1,0 +1,14 @@
+[package]
+name = "klar-file-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform iced GUI frontend for Klar File"
+
+[dependencies]
+klar-file-core.workspace = true
+iced.workspace = true
+arboard.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

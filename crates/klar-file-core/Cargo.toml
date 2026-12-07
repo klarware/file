@@ -7,6 +7,8 @@ description = "Core file manager engine for Klar File (GUI agnostic)"
 
 [dependencies]
 thiserror.workspace = true
+serde.workspace = true
+toml.workspace = true
 open.workspace = true
 trash.workspace = true
 

@@ -11,7 +11,7 @@ use iced::{
     Background, Border, Color, Element, Length, Padding, Subscription, Task, Theme, window,
 };
 use klar_file_core::{
-    Browser, ClipboardOp, Place, SortKey, SortOrder, list_places, open_terminal_at, open_with_os,
+    Browser, ClipboardOp, FileConfig, Place, SortKey, SortOrder, open_terminal_at, open_with_os,
     reveal_in_system_explorer,
 };
 
@@ -71,6 +71,7 @@ enum Message {
     GoForward,
     GoUp,
     Refresh,
+    TogglePinCurrent,
     StartEditPath,
     PathInputChanged(String),
     SubmitPath,
@@ -123,6 +124,8 @@ impl LazyClipboard {
 
 struct GuiApp {
     browser: Browser,
+    config: FileConfig,
+    config_path: Option<PathBuf>,
     places: Vec<Place>,
     modifiers: Modifiers,
     open_menu: Option<MenuKind>,
@@ -140,9 +143,17 @@ struct GuiApp {
 impl GuiApp {
     fn new(browser: Browser) -> Self {
         let path_str = browser.current_dir().display().to_string();
+        let config_path = FileConfig::default_config_path();
+        let config = config_path
+            .as_deref()
+            .map(FileConfig::load_or_init)
+            .unwrap_or_default();
+        let places = config.resolve_places();
         Self {
             browser,
-            places: list_places(),
+            config,
+            config_path,
+            places,
             modifiers: Modifiers::empty(),
             open_menu: None,
             modal: None,
@@ -237,12 +248,37 @@ impl GuiApp {
             }
             Message::Refresh => {
                 self.last_click = None;
-                self.places = list_places();
+                if let Some(ref p) = self.config_path {
+                    self.config = FileConfig::load_or_init(p);
+                }
+                self.places = self.config.resolve_places();
                 if let Err(e) = self.browser.refresh() {
                     self.status_msg = format!("Refresh failed: {e}");
                 } else {
                     self.status_msg = "Refreshed".to_owned();
                 }
+            }
+            Message::TogglePinCurrent => {
+                let cur = self.browser.current_dir().to_path_buf();
+                let pinned = if self.config.is_pinned(&cur) {
+                    self.config.unpin_place(&cur);
+                    false
+                } else {
+                    self.config.pin_place(cur);
+                    true
+                };
+                if let Some(ref p) = self.config_path
+                    && let Err(e) = self.config.save(p)
+                {
+                    self.status_msg = format!("Config save failed: {e}");
+                } else {
+                    self.status_msg = if pinned {
+                        "Pinned to Places".to_owned()
+                    } else {
+                        "Removed from Places".to_owned()
+                    };
+                }
+                self.places = self.config.resolve_places();
             }
             Message::StartEditPath => {
                 self.editing_path = true;
@@ -875,11 +911,42 @@ impl GuiApp {
         });
 
         // Sidebar: Quick Access + Drives
+        let is_cur_pinned = self.config.is_pinned(self.browser.current_dir());
+        let pin_btn = button(
+            text(if is_cur_pinned { "Unpin" } else { "+ Pin" })
+                .size(10)
+                .color(FG_MUTED),
+        )
+        .padding([2, 6])
+        .style(|_theme, status| {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                _ => Color::TRANSPARENT,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: FG_MUTED,
+                border: Border {
+                    radius: 2.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::TogglePinCurrent);
+
         let mut sidebar_items: Vec<Element<'_, Message>> = Vec::new();
         sidebar_items.push(
-            container(text("PLACES").size(10).color(FG_MUTED))
-                .padding([6, 10])
-                .into(),
+            container(
+                row![
+                    text("PLACES").size(10).color(FG_MUTED),
+                    horizontal_space(),
+                    pin_btn,
+                ]
+                .align_y(iced::Alignment::Center),
+            )
+            .padding([6, 8])
+            .into(),
         );
         let mut added_drives_hdr = false;
         for place in &self.places {

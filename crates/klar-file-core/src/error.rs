@@ -24,6 +24,9 @@ pub enum CoreError {
     #[error("trash error: {0}")]
     Trash(String),
 
+    #[error("config error: {0}")]
+    Config(String),
+
     #[error("failed to open '{path}': {source}")]
     Open {
         path: PathBuf,

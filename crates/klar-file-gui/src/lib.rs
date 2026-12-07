@@ -983,7 +983,7 @@ impl GuiApp {
         let back_btn = nav_button("←", self.browser.can_go_back(), Message::GoBack);
         let fwd_btn = nav_button("→", self.browser.can_go_forward(), Message::GoForward);
         let up_btn = nav_button("↑", true, Message::GoUp);
-        let refresh_btn = nav_button("↻", true, Message::Refresh);
+        let refresh_btn = nav_button("Refresh", true, Message::Refresh);
 
         let address_widget: Element<'_, Message> = if self.editing_path {
             text_input("Path...", &self.path_input)
@@ -1152,8 +1152,8 @@ impl GuiApp {
         let sort_arrow = |k: SortKey| -> &'static str {
             if self.browser.sort_key() == k {
                 match self.browser.sort_order() {
-                    SortOrder::Asc => " ▲",
-                    SortOrder::Desc => " ▼",
+                    SortOrder::Asc => " ↑",
+                    SortOrder::Desc => " ↓",
                 }
             } else {
                 ""

@@ -481,4 +481,25 @@ mod tests {
             PathBuf::from("/nonexistent/target")
         );
     }
+
+    #[test]
+    fn delete_permanently_and_unique_destination_incrementing() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("report.txt");
+        fs::write(&file, "v1").unwrap();
+        let copy1 = unique_destination(dir.path(), OsStr::new("report.txt")).unwrap();
+        assert_eq!(copy1, dir.path().join("report (copy).txt"));
+        fs::write(&copy1, "v2").unwrap();
+        let copy2 = unique_destination(dir.path(), OsStr::new("report.txt")).unwrap();
+        assert_eq!(copy2, dir.path().join("report (copy 2).txt"));
+
+        let nested = dir.path().join("folder");
+        fs::create_dir_all(nested.join("inner")).unwrap();
+        fs::write(nested.join("inner").join("leaf.txt"), "leaf").unwrap();
+
+        delete_permanently(&[file.clone(), nested.clone()]).unwrap();
+        assert!(!file.exists());
+        assert!(!nested.exists());
+        assert!(copy1.is_file());
+    }
 }

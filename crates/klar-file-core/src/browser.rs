@@ -931,4 +931,49 @@ mod tests {
         b.go_up().unwrap();
         assert_eq!(b.current_dir(), dir.path());
     }
+
+    #[test]
+    fn multi_select_extend_toggle_and_batch_delete_permanently() {
+        let dir = TempDir::new().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+
+        let mut b = Browser::open(dir.path()).unwrap();
+        b.select_only(0);
+        b.extend_select(2);
+        assert_eq!(b.selected().len(), 3); // a, b, c
+
+        b.toggle_select(1); // deselect b
+        assert_eq!(b.selected().len(), 2); // a, c
+
+        let deleted = b.delete_selected_permanently().unwrap();
+        assert_eq!(deleted, 2);
+        assert!(!dir.path().join("a.txt").exists());
+        assert!(dir.path().join("b.txt").is_file());
+        assert!(!dir.path().join("c.txt").exists());
+        assert!(dir.path().join("d.txt").is_file());
+        assert!(b.selected().is_empty());
+    }
+
+    #[test]
+    fn hidden_files_toggle_and_move_cursor_with_extend() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(".secret"), "shh").unwrap();
+        fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+        fs::write(dir.path().join("beta.txt"), "b").unwrap();
+
+        let mut b = Browser::open(dir.path()).unwrap();
+        assert!(!b.show_hidden());
+        assert_eq!(b.entries().len(), 2);
+
+        b.toggle_hidden();
+        assert!(b.show_hidden());
+        assert_eq!(b.entries().len(), 3);
+
+        b.select_only(0);
+        b.move_cursor(1, true);
+        assert_eq!(b.selected().len(), 2);
+        assert_eq!(b.cursor(), Some(1));
+    }
 }

@@ -54,51 +54,29 @@ pub fn compute_file_hash(path: &Path, algo: HashAlgo) -> Result<String, CoreErro
     use std::fmt::Write as _;
     use std::io::Read as _;
 
-    fn to_hex(bytes: &[u8]) -> String {
-        let mut s = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
+    fn hash_stream<D: Digest>(mut file: fs::File) -> Result<String, CoreError> {
+        let mut hasher = D::new();
+        let mut buf = [0u8; 65_536];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finalize();
+        let mut s = String::with_capacity(digest.len() * 2);
+        for b in digest {
             let _ = write!(&mut s, "{b:02x}");
         }
-        s
+        Ok(s)
     }
 
-    let mut file = fs::File::open(path)?;
-    let mut buf = [0u8; 65_536];
-
+    let file = fs::File::open(path)?;
     match algo {
-        HashAlgo::Sha256 => {
-            let mut hasher = Sha256::new();
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            Ok(to_hex(&hasher.finalize()))
-        }
-        HashAlgo::Sha1 => {
-            let mut hasher = Sha1::new();
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            Ok(to_hex(&hasher.finalize()))
-        }
-        HashAlgo::Md5 => {
-            let mut hasher = Md5::new();
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            Ok(to_hex(&hasher.finalize()))
-        }
+        HashAlgo::Sha256 => hash_stream::<Sha256>(file),
+        HashAlgo::Sha1 => hash_stream::<Sha1>(file),
+        HashAlgo::Md5 => hash_stream::<Md5>(file),
     }
 }
 
@@ -261,9 +239,8 @@ pub fn validate_entry_name(raw: &str) -> Result<&str, CoreError> {
     Ok(name)
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
     matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"
@@ -333,7 +310,7 @@ fn ensure_not_copy_into_self(src: &Path, dst: &Path) -> Result<(), CoreError> {
     let Ok(src_canon) = fs::canonicalize(src) else {
         return Ok(());
     };
-    let mut ancestor = dst.parent();
+    let mut ancestor = Some(dst);
     while let Some(dir) = ancestor {
         if let Ok(canon) = fs::canonicalize(dir) {
             if canon.starts_with(&src_canon) {
@@ -475,14 +452,28 @@ pub fn reveal_in_system_explorer(path: &Path) -> Result<(), CoreError> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let escaped = path.to_string_lossy().replace('"', "\"\"");
-        Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{escaped}\""))
-            .spawn()
-            .map_err(|source| CoreError::Open {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['\\', '/']);
+        // Drive roots like "C:\" cannot be selected; open the root folder directly.
+        let is_drive_root = trimmed.len() == 2 && trimmed.ends_with(':');
+        if is_drive_root || raw.ends_with('\\') && path.parent().is_none() {
+            Command::new("explorer.exe")
+                .arg(path)
+                .spawn()
+                .map_err(|source| CoreError::Open {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        } else {
+            let escaped = trimmed.replace('"', "\"\"");
+            Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{escaped}\""))
+                .spawn()
+                .map_err(|source| CoreError::Open {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        }
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -512,7 +503,12 @@ pub fn reveal_in_system_explorer(path: &Path) -> Result<(), CoreError> {
 pub fn open_terminal_at(dir: &Path) -> Result<(), CoreError> {
     #[cfg(target_os = "windows")]
     {
-        if Command::new("wt.exe").args(["-d"]).arg(dir).spawn().is_ok() {
+        if Command::new("wt.exe")
+            .args(["-d", "."])
+            .current_dir(dir)
+            .spawn()
+            .is_ok()
+        {
             return Ok(());
         }
         Command::new("powershell.exe")

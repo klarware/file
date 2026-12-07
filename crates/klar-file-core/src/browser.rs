@@ -19,12 +19,16 @@ pub enum EntryKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     pub name: String,
+    pub name_lower: String,
     pub path: PathBuf,
     pub kind: EntryKind,
     pub extension: String,
     pub size: u64,
     pub modified_secs: u64,
     pub is_hidden: bool,
+    type_label_cached: String,
+    modified_label_cached: String,
+    icon_key_cached: String,
 }
 
 impl FileEntry {
@@ -32,18 +36,16 @@ impl FileEntry {
         self.kind == EntryKind::Directory
     }
 
-    pub fn type_label(&self) -> String {
-        match self.kind {
-            EntryKind::Directory => "Folder".to_owned(),
-            EntryKind::Symlink => "Link".to_owned(),
-            EntryKind::File => {
-                if self.extension.is_empty() {
-                    "File".to_owned()
-                } else {
-                    self.extension.to_uppercase()
-                }
-            }
-        }
+    pub fn type_label(&self) -> &str {
+        &self.type_label_cached
+    }
+
+    pub fn modified_label(&self) -> &str {
+        &self.modified_label_cached
+    }
+
+    pub fn icon_key(&self) -> &str {
+        &self.icon_key_cached
     }
 }
 
@@ -641,7 +643,7 @@ impl Browser {
             .all_entries
             .iter()
             .filter(|e| self.show_hidden || !e.is_hidden)
-            .filter(|e| query.is_empty() || e.name.to_lowercase().contains(&query))
+            .filter(|e| query.is_empty() || e.name_lower.contains(&query))
             .cloned()
             .collect();
 
@@ -655,23 +657,22 @@ impl Browser {
             }
             let primary = match key {
                 SortKey::Name => a
-                    .name
-                    .to_lowercase()
-                    .cmp(&b.name.to_lowercase())
+                    .name_lower
+                    .cmp(&b.name_lower)
                     .then_with(|| a.name.cmp(&b.name)),
                 SortKey::Size => a
                     .size
                     .cmp(&b.size)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                    .then_with(|| a.name_lower.cmp(&b.name_lower)),
                 SortKey::Modified => a
                     .modified_secs
                     .cmp(&b.modified_secs)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                    .then_with(|| a.name_lower.cmp(&b.name_lower)),
                 SortKey::Type => a
                     .extension
                     .to_lowercase()
                     .cmp(&b.extension.to_lowercase())
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                    .then_with(|| a.name_lower.cmp(&b.name_lower)),
             };
             match order {
                 SortOrder::Asc => primary,
@@ -764,15 +765,33 @@ fn read_dir_entries(dir: &Path) -> Result<Vec<FileEntry>, CoreError> {
             .unwrap_or(0);
 
         let is_hidden = is_entry_hidden(&name, &meta);
+        let name_lower = name.to_lowercase();
+        let type_label_cached = match kind {
+            EntryKind::Directory => "Folder".to_owned(),
+            EntryKind::Symlink => "Link".to_owned(),
+            EntryKind::File => {
+                if extension.is_empty() {
+                    "File".to_owned()
+                } else {
+                    extension.to_uppercase()
+                }
+            }
+        };
+        let modified_label_cached = format_modified_time(modified_secs);
+        let icon_key_cached = crate::icon::icon_cache_key(&path, kind);
 
         out.push(FileEntry {
             name,
+            name_lower,
             path,
             kind,
             extension,
             size,
             modified_secs,
             is_hidden,
+            type_label_cached,
+            modified_label_cached,
+            icon_key_cached,
         });
     }
     Ok(out)
@@ -810,8 +829,7 @@ pub fn format_modified_time(unix_secs: u64) -> String {
 #[cfg(target_os = "windows")]
 fn format_windows_local_time(unix_secs: u64) -> Option<String> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-    use windows::Win32::System::Time::FileTimeToSystemTime;
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
     // Windows FILETIME epoch is 1601-01-01 in 100-nanosecond intervals.
     const UNIX_TO_WINDOWS_EPOCH_SECS: u64 = 11_644_473_600;
@@ -822,16 +840,16 @@ fn format_windows_local_time(unix_secs: u64) -> Option<String> {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
-    let mut local_ft = FILETIME::default();
-    let mut st = SYSTEMTIME::default();
-    // SAFETY: Standard Win32 FILETIME -> local FILETIME -> SYSTEMTIME conversion.
+    let mut utc_st = SYSTEMTIME::default();
+    let mut local_st = SYSTEMTIME::default();
+    // SAFETY: Standard Win32 UTC FILETIME -> UTC SYSTEMTIME -> DST-accurate local SYSTEMTIME.
     unsafe {
-        FileTimeToLocalFileTime(&utc_ft, &mut local_ft).ok()?;
-        FileTimeToSystemTime(&local_ft, &mut st).ok()?;
+        FileTimeToSystemTime(&utc_ft, &mut utc_st).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut local_st).ok()?;
     }
     Some(format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+        local_st.wYear, local_st.wMonth, local_st.wDay, local_st.wHour, local_st.wMinute
     ))
 }
 

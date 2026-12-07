@@ -31,10 +31,13 @@ fn main() {
             .args(["/nologo", "/fo"])
             .arg(&res_path)
             .arg(&rc_path)
-            .status()
-            .expect("failed to execute rc.exe");
-        assert!(status.success(), "rc.exe failed to compile icon resource");
-        println!("cargo:rustc-link-arg={}", res_path.display());
+            .status();
+        match status {
+            Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", res_path.display()),
+            _ => println!(
+                "cargo:warning=rc.exe failed to compile icon resource; building klar-file.exe without embedded icon"
+            ),
+        }
     } else {
         let obj_path = out_dir.join("klar-file-icon.o");
         let windres = if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86") {
@@ -59,7 +62,7 @@ fn main() {
                     .status()
             });
         match status {
-            Ok(s) if s.success() => println!("cargo:rustc-link-arg={}", obj_path.display()),
+            Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", obj_path.display()),
             _ => println!(
                 "cargo:warning=windres failed or not found; building klar-file.exe without embedded icon"
             ),

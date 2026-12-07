@@ -6,6 +6,7 @@ use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::mouse;
 use iced::widget::image as iced_image;
+use iced::widget::scrollable::RelativeOffset;
 use iced::widget::{
     button, center, column, container, horizontal_rule, horizontal_space, mouse_area, opaque, row,
     scrollable, stack, text, text_input, vertical_rule,
@@ -15,10 +16,10 @@ use iced::{
     Subscription, Task, Theme, time, window,
 };
 use klar_file_core::{
-    Browser, ClipboardOp, EntryProperties, FileConfig, HashAlgo, IconBitmap, Place, SortKey,
-    SortOrder, compress_to_zip, compute_file_hash, dir_fingerprint, extract_entry_icon,
-    extract_zip_to_named_folder, format_modified_time, icon_cache_key, inspect_properties,
-    open_terminal_at, open_with_os, reveal_in_system_explorer,
+    Browser, ClipboardOp, EntryKind, EntryProperties, FileConfig, HashAlgo, IconBitmap, Place,
+    SortKey, SortOrder, compress_to_zip, compute_file_hash, dir_fingerprint, extract_entry_icon,
+    extract_zip_to_named_folder, format_modified_time, inspect_properties, open_terminal_at,
+    open_with_os, reveal_in_system_explorer,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-file-64.rgba");
@@ -118,7 +119,7 @@ enum Message {
     ClickRow(usize),
     ActivateFocused,
     OpenTerminal,
-    RevealInExplorer,
+    RevealInExplorer(Option<PathBuf>),
     CopySelected,
     CutSelected,
     Paste,
@@ -131,10 +132,13 @@ enum Message {
     OpenNewFolderModal,
     OpenRenameModal,
     OpenProperties(Option<PathBuf>),
-    PropertiesLoaded(Result<EntryProperties, String>),
+    PropertiesLoaded {
+        req_id: u64,
+        result: Result<EntryProperties, String>,
+    },
     ComputeHash(HashAlgo),
     HashComputed {
-        path: PathBuf,
+        req_id: u64,
         algo: HashAlgo,
         result: Result<String, String>,
     },
@@ -149,7 +153,7 @@ enum Message {
     ModalCancel,
     IconsLoaded(Vec<(String, Option<IconBitmap>)>),
     WatchTick,
-    WatchChecked(PathBuf, Option<(u64, usize, u64)>),
+    WatchChecked(u64, PathBuf, Option<(u64, usize, u64)>),
     ExitApp,
 }
 
@@ -191,13 +195,17 @@ struct GuiApp {
     path_input: String,
     path_input_id: text_input::Id,
     filter_input_id: text_input::Id,
-    last_click: Option<(Instant, usize)>,
+    list_scroll_id: scrollable::Id,
+    last_click: Option<(Instant, PathBuf)>,
     clipboard: LazyClipboard,
     status_msg: String,
     icon_cache: HashMap<String, Option<iced_image::Handle>>,
     icons_in_flight: HashSet<String>,
     last_dir_fingerprint: Option<(u64, usize, u64)>,
     watch_in_flight: bool,
+    watch_gen: u64,
+    properties_req_id: u64,
+    active_archive_ops: usize,
 }
 
 impl GuiApp {
@@ -226,6 +234,7 @@ impl GuiApp {
             path_input: path_str,
             path_input_id: text_input::Id::unique(),
             filter_input_id: text_input::Id::unique(),
+            list_scroll_id: scrollable::Id::unique(),
             last_click: None,
             clipboard: LazyClipboard::Uninit,
             status_msg: String::new(),
@@ -233,15 +242,35 @@ impl GuiApp {
             icons_in_flight: HashSet::new(),
             last_dir_fingerprint: None,
             watch_in_flight: false,
+            watch_gen: 0,
+            properties_req_id: 0,
+            active_archive_ops: 0,
         }
+    }
+
+    fn bump_watch_gen(&mut self) {
+        self.watch_gen = self.watch_gen.wrapping_add(1);
+        self.last_dir_fingerprint = None;
+    }
+
+    fn scroll_cursor_into_view(&self) -> Task<Message> {
+        let len = self.browser.entries().len();
+        let Some(cursor) = self.browser.cursor() else {
+            return Task::none();
+        };
+        if len <= 1 {
+            return Task::none();
+        }
+        let y = (cursor as f32 / (len - 1) as f32).clamp(0.0, 1.0);
+        scrollable::snap_to(self.list_scroll_id.clone(), RelativeOffset { x: 0.0, y })
     }
 
     fn request_missing_icons(&mut self) -> Task<Message> {
         let mut missing = Vec::new();
         for entry in self.browser.entries() {
-            let key = icon_cache_key(&entry.path, entry.kind);
-            if !self.icon_cache.contains_key(&key) && self.icons_in_flight.insert(key.clone()) {
-                missing.push((key, entry.path.clone(), entry.kind));
+            let key = entry.icon_key();
+            if !self.icon_cache.contains_key(key) && self.icons_in_flight.insert(key.to_owned()) {
+                missing.push((key.to_owned(), entry.path.clone(), entry.kind));
             }
         }
         if missing.is_empty() {
@@ -294,7 +323,8 @@ impl GuiApp {
             | Message::ModifiersChanged(_)
             | Message::IconsLoaded(_)
             | Message::WatchTick
-            | Message::WatchChecked(_, _)
+            | Message::WatchChecked(_, _, _)
+            | Message::PropertiesLoaded { .. }
             | Message::HashComputed { .. }
             | Message::KeyEvent { .. } => {}
             _ => {
@@ -369,7 +399,7 @@ impl GuiApp {
             Message::Navigate(path) => match self.browser.navigate(&path) {
                 Ok(()) => {
                     self.last_click = None;
-                    self.last_dir_fingerprint = None;
+                    self.bump_watch_gen();
                     self.sync_path_input();
                     return self.request_missing_icons();
                 }
@@ -379,12 +409,11 @@ impl GuiApp {
                 if self.modal.is_some() || !self.browser.can_go_back() {
                     return Task::none();
                 }
-                self.open_menu = None;
                 if let Err(e) = self.browser.go_back() {
                     self.status_msg = format!("Back failed: {e}");
                 } else {
                     self.last_click = None;
-                    self.last_dir_fingerprint = None;
+                    self.bump_watch_gen();
                     self.sync_path_input();
                     return self.request_missing_icons();
                 }
@@ -393,12 +422,11 @@ impl GuiApp {
                 if self.modal.is_some() || !self.browser.can_go_forward() {
                     return Task::none();
                 }
-                self.open_menu = None;
                 if let Err(e) = self.browser.go_forward() {
                     self.status_msg = format!("Forward failed: {e}");
                 } else {
                     self.last_click = None;
-                    self.last_dir_fingerprint = None;
+                    self.bump_watch_gen();
                     self.sync_path_input();
                     return self.request_missing_icons();
                 }
@@ -408,14 +436,14 @@ impl GuiApp {
                     self.status_msg = format!("Up failed: {e}");
                 } else {
                     self.last_click = None;
-                    self.last_dir_fingerprint = None;
+                    self.bump_watch_gen();
                     self.sync_path_input();
                     return self.request_missing_icons();
                 }
             }
             Message::Refresh => {
                 self.last_click = None;
-                self.last_dir_fingerprint = None;
+                self.bump_watch_gen();
                 if let Some(ref p) = self.config_path {
                     self.config = FileConfig::load_or_init(p);
                 }
@@ -508,16 +536,19 @@ impl GuiApp {
                     self.last_click = None;
                 } else {
                     let now = Instant::now();
-                    let is_double = self.last_click.is_some_and(|(t, prev_idx)| {
-                        prev_idx == idx
-                            && now.duration_since(t) <= Duration::from_millis(DOUBLE_CLICK_MS)
+                    let clicked_path = self.browser.entries().get(idx).map(|e| e.path.clone());
+                    let is_double = clicked_path.as_ref().is_some_and(|p| {
+                        self.last_click.as_ref().is_some_and(|(t, prev_path)| {
+                            prev_path == p
+                                && now.duration_since(*t) <= Duration::from_millis(DOUBLE_CLICK_MS)
+                        })
                     });
                     self.browser.select_only(idx);
                     if is_double {
                         self.last_click = None;
                         return self.update(Message::ActivateFocused);
                     }
-                    self.last_click = Some((now, idx));
+                    self.last_click = clicked_path.map(|p| (now, p));
                 }
             }
             Message::ActivateFocused => {
@@ -534,11 +565,9 @@ impl GuiApp {
                     self.status_msg = format!("Terminal failed: {e}");
                 }
             }
-            Message::RevealInExplorer => {
-                let target = self
-                    .browser
-                    .focused_entry()
-                    .map(|e| e.path.clone())
+            Message::RevealInExplorer(explicit) => {
+                let target = explicit
+                    .or_else(|| self.browser.focused_entry().map(|e| e.path.clone()))
                     .unwrap_or_else(|| self.browser.current_dir().to_path_buf());
                 if let Err(e) = reveal_in_system_explorer(&target) {
                     self.status_msg = format!("Reveal failed: {e}");
@@ -557,7 +586,11 @@ impl GuiApp {
                 }
             }
             Message::Paste => match self.browser.paste_into_current() {
-                Ok(n) if n > 0 => self.status_msg = format!("Pasted {n} item(s)"),
+                Ok(n) if n > 0 => {
+                    self.bump_watch_gen();
+                    self.status_msg = format!("Pasted {n} item(s)");
+                    return self.request_missing_icons();
+                }
                 Ok(_) => {}
                 Err(e) => self.status_msg = format!("Paste failed: {e}"),
             },
@@ -581,6 +614,7 @@ impl GuiApp {
                 self.browser.select_all();
             }
             Message::OpenNewFolderModal => {
+                self.properties_req_id = self.properties_req_id.wrapping_add(1);
                 self.modal = Some(Modal::NewFolder {
                     input: "New Folder".to_owned(),
                 });
@@ -588,6 +622,7 @@ impl GuiApp {
             }
             Message::OpenRenameModal => {
                 if let Some(entry) = self.browser.focused_entry().cloned() {
+                    self.properties_req_id = self.properties_req_id.wrapping_add(1);
                     self.modal = Some(Modal::Rename {
                         target: entry.path,
                         input: entry.name,
@@ -598,6 +633,7 @@ impl GuiApp {
             Message::RequestDelete { permanent } => {
                 let paths = self.browser.selected_paths();
                 if !paths.is_empty() {
+                    self.properties_req_id = self.properties_req_id.wrapping_add(1);
                     self.modal = Some(Modal::ConfirmDelete { paths, permanent });
                 }
             }
@@ -613,13 +649,27 @@ impl GuiApp {
                 };
                 match modal {
                     Modal::NewFolder { input } => match self.browser.create_folder(&input) {
-                        Ok(_) => self.status_msg = format!("Created folder '{input}'"),
-                        Err(e) => self.status_msg = format!("Create folder failed: {e}"),
+                        Ok(_) => {
+                            self.bump_watch_gen();
+                            self.status_msg = format!("Created folder '{input}'");
+                            return self.request_missing_icons();
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Create folder failed: {e}");
+                            self.modal = Some(Modal::NewFolder { input });
+                        }
                     },
                     Modal::Rename { target, input } => {
                         match self.browser.rename_path(&target, &input) {
-                            Ok(_) => self.status_msg = format!("Renamed to '{input}'"),
-                            Err(e) => self.status_msg = format!("Rename failed: {e}"),
+                            Ok(_) => {
+                                self.bump_watch_gen();
+                                self.status_msg = format!("Renamed to '{input}'");
+                                return self.request_missing_icons();
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Rename failed: {e}");
+                                self.modal = Some(Modal::Rename { target, input });
+                            }
                         }
                     }
                     Modal::ConfirmDelete { paths, permanent } => {
@@ -630,6 +680,7 @@ impl GuiApp {
                         };
                         match res {
                             Ok(n) => {
+                                self.bump_watch_gen();
                                 self.status_msg = if permanent {
                                     format!("Permanently deleted {n} item(s)")
                                 } else {
@@ -656,28 +707,37 @@ impl GuiApp {
                     .or_else(|| self.browser.focused_entry().map(|e| e.path.clone()))
                     .or_else(|| self.browser.selected_paths().into_iter().next())
                     .unwrap_or_else(|| self.browser.current_dir().to_path_buf());
+                self.properties_req_id = self.properties_req_id.wrapping_add(1);
+                let req_id = self.properties_req_id;
                 self.status_msg = "Inspecting properties...".to_owned();
                 return Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || inspect_properties(&path))
+                        let result = tokio::task::spawn_blocking(move || inspect_properties(&path))
                             .await
                             .map_err(|e| e.to_string())
-                            .and_then(|r| r.map_err(|e| e.to_string()))
+                            .and_then(|r| r.map_err(|e| e.to_string()));
+                        Message::PropertiesLoaded { req_id, result }
                     },
-                    Message::PropertiesLoaded,
+                    |msg| msg,
                 );
             }
-            Message::PropertiesLoaded(res) => match res {
-                Ok(props) => {
-                    self.modal = Some(Modal::Properties {
-                        props,
-                        hashes: HashMap::new(),
-                    });
+            Message::PropertiesLoaded { req_id, result } => {
+                if req_id != self.properties_req_id {
+                    return Task::none();
                 }
-                Err(e) => {
-                    self.status_msg = format!("Properties failed: {e}");
+                match result {
+                    Ok(props) => {
+                        self.status_msg.clear();
+                        self.modal = Some(Modal::Properties {
+                            props,
+                            hashes: HashMap::new(),
+                        });
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Properties failed: {e}");
+                    }
                 }
-            },
+            }
             Message::ComputeHash(algo) => {
                 let Some(Modal::Properties { props, hashes }) = &mut self.modal else {
                     return Task::none();
@@ -686,24 +746,33 @@ impl GuiApp {
                     return Task::none();
                 }
                 let path = props.path.clone();
+                let req_id = self.properties_req_id;
                 hashes.insert(algo, HashState::Computing);
                 return Task::perform(
                     async move {
-                        let p = path.clone();
                         let result =
-                            tokio::task::spawn_blocking(move || compute_file_hash(&p, algo))
+                            tokio::task::spawn_blocking(move || compute_file_hash(&path, algo))
                                 .await
                                 .map_err(|e| e.to_string())
                                 .and_then(|r| r.map_err(|e| e.to_string()));
-                        Message::HashComputed { path, algo, result }
+                        Message::HashComputed {
+                            req_id,
+                            algo,
+                            result,
+                        }
                     },
                     |msg| msg,
                 );
             }
-            Message::HashComputed { path, algo, result } => {
-                if let Some(Modal::Properties { props, hashes }) = &mut self.modal
-                    && props.path == path
-                {
+            Message::HashComputed {
+                req_id,
+                algo,
+                result,
+            } => {
+                if req_id != self.properties_req_id {
+                    return Task::none();
+                }
+                if let Some(Modal::Properties { hashes, .. }) = &mut self.modal {
                     let state = match result {
                         Ok(hex) => HashState::Ready(hex),
                         Err(e) => HashState::Error(e),
@@ -716,6 +785,7 @@ impl GuiApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| zip_path.display().to_string());
+                self.active_archive_ops += 1;
                 self.status_msg = format!("Extracting '{label}'...");
                 return Task::perform(
                     async move {
@@ -742,6 +812,7 @@ impl GuiApp {
                     return Task::none();
                 }
                 let dest_dir = self.browser.current_dir().to_path_buf();
+                self.active_archive_ops += 1;
                 self.status_msg = "Compressing to .zip...".to_owned();
                 return Task::perform(
                     async move {
@@ -760,25 +831,40 @@ impl GuiApp {
                     Message::ArchiveFinished,
                 );
             }
-            Message::ArchiveFinished(res) => match res {
-                Ok(msg) => {
-                    self.last_dir_fingerprint = None;
-                    let _ = self.browser.refresh();
-                    self.status_msg = msg;
-                    return self.request_missing_icons();
+            Message::ArchiveFinished(res) => {
+                self.active_archive_ops = self.active_archive_ops.saturating_sub(1);
+                match res {
+                    Ok(msg) => {
+                        self.bump_watch_gen();
+                        let _ = self.browser.refresh();
+                        self.status_msg = msg;
+                        return self.request_missing_icons();
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Archive error: {e}");
+                    }
                 }
-                Err(e) => {
-                    self.status_msg = format!("Archive error: {e}");
-                }
-            },
+            }
             Message::ModalCancel => {
+                self.properties_req_id = self.properties_req_id.wrapping_add(1);
                 self.modal = None;
             }
             Message::IconsLoaded(loaded) => {
                 for (key, bitmap) in loaded {
                     self.icons_in_flight.remove(&key);
                     if self.icon_cache.len() >= 512 {
-                        self.icon_cache.clear();
+                        // Evict per-file path icons first, preserving shared dir/ext icons
+                        self.icon_cache.retain(|k, _| !k.starts_with("path:"));
+                        if self.icon_cache.len() >= 512 {
+                            let keep: HashSet<String> = self
+                                .browser
+                                .entries()
+                                .iter()
+                                .map(|e| e.icon_key().to_owned())
+                                .collect();
+                            self.icon_cache
+                                .retain(|k, _| k == "dir" || keep.contains(k));
+                        }
                     }
                     let handle =
                         bitmap.map(|b| iced_image::Handle::from_rgba(b.width, b.height, b.rgba));
@@ -795,6 +881,7 @@ impl GuiApp {
                 }
                 self.watch_in_flight = true;
                 let dir = self.browser.current_dir().to_path_buf();
+                let watch_gen = self.watch_gen;
                 return Task::perform(
                     async move {
                         let d = dir.clone();
@@ -802,20 +889,26 @@ impl GuiApp {
                             .await
                             .ok()
                             .flatten();
-                        (dir, fp)
+                        (watch_gen, dir, fp)
                     },
-                    |(dir, fp)| Message::WatchChecked(dir, fp),
+                    |(watch_gen, dir, fp)| Message::WatchChecked(watch_gen, dir, fp),
                 );
             }
-            Message::WatchChecked(dir, fp) => {
+            Message::WatchChecked(watch_gen, dir, fp) => {
                 self.watch_in_flight = false;
-                if dir != self.browser.current_dir() {
+                if watch_gen != self.watch_gen
+                    || dir != self.browser.current_dir()
+                    || self.modal.is_some()
+                    || self.context_menu.is_some()
+                    || self.open_menu.is_some()
+                {
                     return Task::none();
                 }
                 if let Some(new_fp) = fp {
                     if let Some(prev_fp) = self.last_dir_fingerprint {
                         if prev_fp != new_fp {
                             self.last_dir_fingerprint = Some(new_fp);
+                            self.last_click = None;
                             if self.browser.refresh().is_ok() {
                                 return self.request_missing_icons();
                             }
@@ -825,7 +918,14 @@ impl GuiApp {
                     }
                 }
             }
-            Message::ExitApp => return fast_exit(),
+            Message::ExitApp => {
+                if self.active_archive_ops > 0 {
+                    self.status_msg =
+                        "Archive operation in progress — please wait before closing".to_owned();
+                    return Task::none();
+                }
+                return iced::exit();
+            }
             Message::KeyEvent {
                 key,
                 modified_key,
@@ -982,32 +1082,43 @@ impl GuiApp {
             match key {
                 Key::Named(Named::ArrowDown) => {
                     self.open_menu = None;
+                    self.context_menu = None;
                     self.browser.move_cursor(1, shift);
+                    return self.scroll_cursor_into_view();
                 }
                 Key::Named(Named::ArrowUp) => {
                     self.open_menu = None;
+                    self.context_menu = None;
                     self.browser.move_cursor(-1, shift);
+                    return self.scroll_cursor_into_view();
                 }
                 Key::Named(Named::PageDown) => {
                     self.open_menu = None;
+                    self.context_menu = None;
                     self.browser.move_cursor(15, shift);
+                    return self.scroll_cursor_into_view();
                 }
                 Key::Named(Named::PageUp) => {
                     self.open_menu = None;
+                    self.context_menu = None;
                     self.browser.move_cursor(-15, shift);
+                    return self.scroll_cursor_into_view();
                 }
                 Key::Named(Named::Home) => {
                     self.open_menu = None;
+                    self.context_menu = None;
                     if !self.browser.entries().is_empty() {
                         if shift {
                             self.browser.extend_select(0);
                         } else {
                             self.browser.select_only(0);
                         }
+                        return self.scroll_cursor_into_view();
                     }
                 }
                 Key::Named(Named::End) => {
                     self.open_menu = None;
+                    self.context_menu = None;
                     if !self.browser.entries().is_empty() {
                         let last = self.browser.entries().len() - 1;
                         if shift {
@@ -1015,6 +1126,7 @@ impl GuiApp {
                         } else {
                             self.browser.select_only(last);
                         }
+                        return self.scroll_cursor_into_view();
                     }
                 }
                 Key::Named(Named::Enter) => return self.update(Message::ActivateFocused),
@@ -1094,7 +1206,11 @@ impl GuiApp {
                     menu_item("New Folder...", "Ctrl+Shift+N", Message::OpenNewFolderModal),
                     menu_divider(),
                     menu_item("Open in Terminal", "Ctrl+T", Message::OpenTerminal),
-                    menu_item("Open in System Explorer", "", Message::RevealInExplorer),
+                    menu_item(
+                        "Open in System Explorer",
+                        "",
+                        Message::RevealInExplorer(None),
+                    ),
                     menu_item("Properties", "Alt+Enter", Message::OpenProperties(None)),
                     menu_item("Refresh", "F5", Message::Refresh),
                     menu_divider(),
@@ -1129,9 +1245,9 @@ impl GuiApp {
                 vec![
                     menu_item(
                         if self.browser.show_hidden() {
-                            "✓ Show Hidden Files"
+                            "[x] Show Hidden Files"
                         } else {
-                            "   Show Hidden Files"
+                            "[ ] Show Hidden Files"
                         },
                         "Ctrl+H",
                         Message::ToggleHidden,
@@ -1422,7 +1538,7 @@ impl GuiApp {
         for (idx, entry) in self.browser.entries().iter().enumerate() {
             let is_sel = self.browser.selected().contains(&entry.path);
             let is_cut = cut_set.is_some_and(|paths| paths.contains(&entry.path));
-            let badge = if entry.is_dir() { "▸" } else { "·" };
+            let badge = if entry.is_dir() { ">" } else { "-" };
             let badge_color = if entry.is_dir() { FG_FOLDER } else { FG_MUTED };
             let name_color = if is_cut || entry.is_hidden {
                 FG_MUTED
@@ -1435,9 +1551,8 @@ impl GuiApp {
                 format_bytes(entry.size)
             };
 
-            let key = icon_cache_key(&entry.path, entry.kind);
             let leading: Element<'_, Message> =
-                if let Some(Some(handle)) = self.icon_cache.get(&key) {
+                if let Some(Some(handle)) = self.icon_cache.get(entry.icon_key()) {
                     iced_image::Image::new(handle.clone())
                         .width(Length::Fixed(16.0))
                         .height(Length::Fixed(16.0))
@@ -1455,7 +1570,7 @@ impl GuiApp {
                     .spacing(6)
                     .align_y(Alignment::Center)
                     .width(Length::FillPortion(5)),
-                text(format_modified_time(entry.modified_secs))
+                text(entry.modified_label())
                     .size(11)
                     .color(FG_MUTED)
                     .width(Length::FillPortion(3)),
@@ -1521,7 +1636,7 @@ impl GuiApp {
                 })
                 .into()
         } else {
-            container(scrollable(column(list_rows).spacing(0)))
+            container(scrollable(column(list_rows).spacing(0)).id(self.list_scroll_id.clone()))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(|_theme| container::Style {
@@ -1555,8 +1670,7 @@ impl GuiApp {
 
         // Status bar
         let total = self.browser.entries().len();
-        let sel_paths = self.browser.selected_paths();
-        let sel_count = sel_paths.len();
+        let sel_count = self.browser.selected().len();
         let sel_bytes: u64 = self
             .browser
             .entries()
@@ -1623,24 +1737,32 @@ impl GuiApp {
         let is_cur_pinned = self.config.is_pinned(self.browser.current_dir());
         let menu_w = 215.0_f32;
 
+        let mut divider_count = 0usize;
         let items: Vec<Element<'_, Message>> = match ctx.kind {
             ContextMenuKind::Item => {
                 let mut v = vec![
                     menu_item("Open", "Enter", Message::ActivateFocused),
                     menu_item("Rename", "F2", Message::OpenRenameModal),
-                    horizontal_rule(1).into(),
+                    menu_divider(),
                     menu_item("Copy", "Ctrl+C", Message::CopySelected),
                     menu_item("Cut", "Ctrl+X", Message::CutSelected),
                 ];
+                divider_count += 1;
                 if has_clip {
                     v.push(menu_item("Paste", "Ctrl+V", Message::Paste));
                 }
                 v.push(menu_item("Copy Path", "Ctrl+Shift+C", Message::CopyPath));
                 let selected = self.browser.selected_paths();
                 if !selected.is_empty() {
-                    v.push(horizontal_rule(1).into());
+                    v.push(menu_divider());
+                    divider_count += 1;
                     if selected.len() == 1
-                        && selected[0].is_file()
+                        && self
+                            .browser
+                            .entries()
+                            .iter()
+                            .find(|e| e.path == selected[0])
+                            .is_some_and(|e| e.kind == EntryKind::File)
                         && selected[0]
                             .extension()
                             .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
@@ -1657,7 +1779,8 @@ impl GuiApp {
                     }
                     v.push(menu_item("Compress to .zip", "", Message::CompressSelected));
                 }
-                v.push(horizontal_rule(1).into());
+                v.push(menu_divider());
+                divider_count += 1;
                 v.push(menu_item(
                     "Move to Trash",
                     "Del",
@@ -1668,11 +1791,12 @@ impl GuiApp {
                     "Shift+Del",
                     Message::RequestDelete { permanent: true },
                 ));
-                v.push(horizontal_rule(1).into());
+                v.push(menu_divider());
+                divider_count += 1;
                 v.push(menu_item(
                     "Reveal in Explorer",
                     "",
-                    Message::RevealInExplorer,
+                    Message::RevealInExplorer(None),
                 ));
                 v.push(menu_item(
                     "Properties",
@@ -1690,7 +1814,8 @@ impl GuiApp {
                 if has_clip {
                     v.push(menu_item("Paste", "Ctrl+V", Message::Paste));
                 }
-                v.push(horizontal_rule(1).into());
+                v.push(menu_divider());
+                divider_count += 1;
                 v.push(menu_item("Refresh", "F5", Message::Refresh));
                 v.push(menu_item("Open Terminal Here", "", Message::OpenTerminal));
                 v.push(menu_item(
@@ -1705,7 +1830,7 @@ impl GuiApp {
                 v.push(menu_item(
                     "Reveal in Explorer",
                     "",
-                    Message::RevealInExplorer,
+                    Message::RevealInExplorer(Some(self.browser.current_dir().to_path_buf())),
                 ));
                 v.push(menu_item(
                     "Properties",
@@ -1715,7 +1840,8 @@ impl GuiApp {
                 v
             }
         };
-        let est_h = (items.len() as f32) * 26.0 + 12.0;
+        let row_count = items.len().saturating_sub(divider_count);
+        let est_h = (row_count as f32) * 26.0 + (divider_count as f32) * 7.0 + 12.0;
         let x = ctx
             .pos
             .x
@@ -2191,13 +2317,6 @@ fn prop_row<'a>(label: &'a str, value: String) -> Element<'a, Message> {
     .spacing(8)
     .align_y(Alignment::Start)
     .into()
-}
-
-fn fast_exit() -> Task<Message> {
-    #[cfg(not(test))]
-    std::process::exit(0);
-    #[cfg(test)]
-    iced::exit()
 }
 
 /// Launch the cross-platform `iced` GUI frontend.

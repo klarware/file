@@ -47,6 +47,7 @@ impl FileConfig {
         #[cfg(not(target_os = "windows"))]
         {
             std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
                 .map(|dir| dir.join("klar-file").join("config.toml"))
@@ -95,7 +96,9 @@ impl FileConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
         let body = toml::to_string_pretty(self).map_err(|e| CoreError::Config(e.to_string()))?;

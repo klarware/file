@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::mouse;
 use iced::widget::image as iced_image;
 use iced::widget::{
     button, center, column, container, horizontal_rule, horizontal_space, mouse_area, opaque, row,
@@ -262,6 +263,10 @@ impl GuiApp {
                 Err(e) => self.status_msg = format!("Cannot open '{}': {e}", path.display()),
             },
             Message::GoBack => {
+                if self.modal.is_some() || !self.browser.can_go_back() {
+                    return Task::none();
+                }
+                self.open_menu = None;
                 if let Err(e) = self.browser.go_back() {
                     self.status_msg = format!("Back failed: {e}");
                 } else {
@@ -271,6 +276,10 @@ impl GuiApp {
                 }
             }
             Message::GoForward => {
+                if self.modal.is_some() || !self.browser.can_go_forward() {
+                    return Task::none();
+                }
+                self.open_menu = None;
                 if let Err(e) = self.browser.go_forward() {
                     self.status_msg = format!("Forward failed: {e}");
                 } else {
@@ -739,6 +748,10 @@ impl GuiApp {
             }),
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 Some(Message::ModifiersChanged(mods))
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => Some(Message::GoBack),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
+                Some(Message::GoForward)
             }
             _ => None,
         });

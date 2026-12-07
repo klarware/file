@@ -16,7 +16,8 @@ use iced::{
 };
 use klar_file_core::{
     Browser, ClipboardOp, FileConfig, IconBitmap, Place, SortKey, SortOrder, extract_entry_icon,
-    icon_cache_key, open_terminal_at, open_with_os, reveal_in_system_explorer,
+    format_modified_time, icon_cache_key, open_terminal_at, open_with_os,
+    reveal_in_system_explorer,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-file-64.rgba");
@@ -1080,8 +1081,13 @@ impl GuiApp {
             row![
                 col_header(
                     format!("Name{}", sort_arrow(SortKey::Name)),
-                    Length::FillPortion(6),
+                    Length::FillPortion(5),
                     SortKey::Name,
+                ),
+                col_header(
+                    format!("Modified{}", sort_arrow(SortKey::Modified)),
+                    Length::FillPortion(3),
+                    SortKey::Modified,
                 ),
                 col_header(
                     format!("Type{}", sort_arrow(SortKey::Type)),
@@ -1146,7 +1152,11 @@ impl GuiApp {
                 row![leading, text(&entry.name).size(12).color(name_color),]
                     .spacing(6)
                     .align_y(Alignment::Center)
-                    .width(Length::FillPortion(6)),
+                    .width(Length::FillPortion(5)),
+                text(format_modified_time(entry.modified_secs))
+                    .size(11)
+                    .color(FG_MUTED)
+                    .width(Length::FillPortion(3)),
                 text(entry.type_label())
                     .size(11)
                     .color(FG_MUTED)

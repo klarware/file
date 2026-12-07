@@ -5,7 +5,10 @@ pub mod error;
 pub mod icon;
 pub mod ops;
 
-pub use browser::{Browser, ClipboardOp, EntryKind, FileClipboard, FileEntry, SortKey, SortOrder};
+pub use browser::{
+    Browser, ClipboardOp, EntryKind, FileClipboard, FileEntry, SortKey, SortOrder,
+    format_modified_time,
+};
 pub use config::{ConfiguredPlace, FileConfig};
 pub use error::CoreError;
 pub use icon::{IconBitmap, extract_entry_icon, icon_cache_key};

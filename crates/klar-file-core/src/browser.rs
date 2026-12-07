@@ -295,7 +295,10 @@ impl Browser {
             self.sort_order = self.sort_order.flip();
         } else {
             self.sort_key = key;
-            self.sort_order = SortOrder::Asc;
+            self.sort_order = match key {
+                SortKey::Modified | SortKey::Size => SortOrder::Desc,
+                SortKey::Name | SortKey::Type => SortOrder::Asc,
+            };
         }
         self.rebuild_visible();
     }
@@ -787,6 +790,68 @@ fn is_entry_hidden(name: &str, meta: &fs::Metadata) -> bool {
 #[cfg(not(target_os = "windows"))]
 fn is_entry_hidden(name: &str, _meta: &fs::Metadata) -> bool {
     name.starts_with('.')
+}
+
+/// Format a UNIX epoch timestamp (seconds) as `YYYY-MM-DD HH:MM` in local time on Windows
+/// (and UTC on non-Windows without extra dependencies). Returns empty string for `0`.
+pub fn format_modified_time(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return String::new();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(s) = format_windows_local_time(unix_secs) {
+            return s;
+        }
+    }
+    format_utc_time(unix_secs)
+}
+
+#[cfg(target_os = "windows")]
+fn format_windows_local_time(unix_secs: u64) -> Option<String> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+
+    // Windows FILETIME epoch is 1601-01-01 in 100-nanosecond intervals.
+    const UNIX_TO_WINDOWS_EPOCH_SECS: u64 = 11_644_473_600;
+    let ticks = unix_secs
+        .checked_add(UNIX_TO_WINDOWS_EPOCH_SECS)?
+        .checked_mul(10_000_000)?;
+    let utc_ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut local_ft = FILETIME::default();
+    let mut st = SYSTEMTIME::default();
+    // SAFETY: Standard Win32 FILETIME -> local FILETIME -> SYSTEMTIME conversion.
+    unsafe {
+        FileTimeToLocalFileTime(&utc_ft, &mut local_ft).ok()?;
+        FileTimeToSystemTime(&local_ft, &mut st).ok()?;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+    ))
+}
+
+fn format_utc_time(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
 }
 
 #[cfg(test)]

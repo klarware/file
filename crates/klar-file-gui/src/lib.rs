@@ -11,14 +11,14 @@ use iced::widget::{
     scrollable, stack, text, text_input, vertical_rule,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Length, Padding, Point, Size, Subscription,
-    Task, Theme, time, window,
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Size,
+    Subscription, Task, Theme, time, window,
 };
 use klar_file_core::{
-    Browser, ClipboardOp, EntryProperties, FileConfig, IconBitmap, Place, SortKey, SortOrder,
-    compress_to_zip, dir_fingerprint, extract_entry_icon, extract_zip_to_named_folder,
-    format_modified_time, icon_cache_key, inspect_properties, open_terminal_at, open_with_os,
-    reveal_in_system_explorer,
+    Browser, ClipboardOp, EntryProperties, FileConfig, HashAlgo, IconBitmap, Place, SortKey,
+    SortOrder, compress_to_zip, compute_file_hash, dir_fingerprint, extract_entry_icon,
+    extract_zip_to_named_folder, format_modified_time, icon_cache_key, inspect_properties,
+    open_terminal_at, open_with_os, reveal_in_system_explorer,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-file-64.rgba");
@@ -58,6 +58,13 @@ struct ContextMenu {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum HashState {
+    Computing,
+    Ready(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Modal {
     NewFolder {
         input: String,
@@ -70,7 +77,10 @@ enum Modal {
         paths: Vec<PathBuf>,
         permanent: bool,
     },
-    Properties(EntryProperties),
+    Properties {
+        props: EntryProperties,
+        hashes: HashMap<HashAlgo, HashState>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -113,12 +123,21 @@ enum Message {
     CutSelected,
     Paste,
     CopyPath,
-    CopyText(String),
+    CopyText {
+        label: &'static str,
+        value: String,
+    },
     SelectAll,
     OpenNewFolderModal,
     OpenRenameModal,
     OpenProperties(Option<PathBuf>),
     PropertiesLoaded(Result<EntryProperties, String>),
+    ComputeHash(HashAlgo),
+    HashComputed {
+        path: PathBuf,
+        algo: HashAlgo,
+        result: Result<String, String>,
+    },
     ExtractZip(PathBuf),
     CompressSelected,
     ArchiveFinished(Result<String, String>),
@@ -276,6 +295,7 @@ impl GuiApp {
             | Message::IconsLoaded(_)
             | Message::WatchTick
             | Message::WatchChecked(_, _)
+            | Message::HashComputed { .. }
             | Message::KeyEvent { .. } => {}
             _ => {
                 self.open_menu = None;
@@ -619,13 +639,13 @@ impl GuiApp {
                             Err(e) => self.status_msg = format!("Delete failed: {e}"),
                         }
                     }
-                    Modal::Properties(_) => {}
+                    Modal::Properties { .. } => {}
                 }
             }
-            Message::CopyText(value) => {
+            Message::CopyText { label, value } => {
                 if let Some(cb) = self.clipboard.get_mut() {
                     if cb.set_text(value).is_ok() {
-                        self.status_msg = "Copied path to clipboard".to_owned();
+                        self.status_msg = format!("Copied {label} to clipboard");
                     } else {
                         self.status_msg = "Failed to access clipboard".to_owned();
                     }
@@ -649,12 +669,48 @@ impl GuiApp {
             }
             Message::PropertiesLoaded(res) => match res {
                 Ok(props) => {
-                    self.modal = Some(Modal::Properties(props));
+                    self.modal = Some(Modal::Properties {
+                        props,
+                        hashes: HashMap::new(),
+                    });
                 }
                 Err(e) => {
                     self.status_msg = format!("Properties failed: {e}");
                 }
             },
+            Message::ComputeHash(algo) => {
+                let Some(Modal::Properties { props, hashes }) = &mut self.modal else {
+                    return Task::none();
+                };
+                if !props.is_file || matches!(hashes.get(&algo), Some(HashState::Computing)) {
+                    return Task::none();
+                }
+                let path = props.path.clone();
+                hashes.insert(algo, HashState::Computing);
+                return Task::perform(
+                    async move {
+                        let p = path.clone();
+                        let result =
+                            tokio::task::spawn_blocking(move || compute_file_hash(&p, algo))
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r.map_err(|e| e.to_string()));
+                        Message::HashComputed { path, algo, result }
+                    },
+                    |msg| msg,
+                );
+            }
+            Message::HashComputed { path, algo, result } => {
+                if let Some(Modal::Properties { props, hashes }) = &mut self.modal
+                    && props.path == path
+                {
+                    let state = match result {
+                        Ok(hex) => HashState::Ready(hex),
+                        Err(e) => HashState::Error(e),
+                    };
+                    hashes.insert(algo, state);
+                }
+            }
             Message::ExtractZip(zip_path) => {
                 let label = zip_path
                     .file_name()
@@ -799,7 +855,7 @@ impl GuiApp {
             {
                 return self.update(Message::ModalSubmit);
             }
-            if matches!(modal, Modal::Properties(_))
+            if matches!(modal, Modal::Properties { .. })
                 && let Key::Named(Named::Enter) = key
             {
                 return self.update(Message::ModalCancel);
@@ -1786,7 +1842,7 @@ impl GuiApp {
                 .padding(18)
                 .into()
             }
-            Modal::Properties(props) => {
+            Modal::Properties { props, hashes } => {
                 let plus = if props.truncated { "+" } else { "" };
                 let size_str = format!(
                     "{}{plus} ({}{plus} bytes)",
@@ -1837,6 +1893,103 @@ impl GuiApp {
                     attrs.join(", ")
                 };
                 rows.push(prop_row("Attributes", attr_str));
+
+                if props.is_file {
+                    rows.push(horizontal_rule(1).into());
+                    let mut hash_btns = row![
+                        text("Checksums")
+                            .size(12)
+                            .color(FG_MUTED)
+                            .width(Length::Fixed(80.0)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+                    for algo in HashAlgo::ALL {
+                        let computing = matches!(hashes.get(&algo), Some(HashState::Computing));
+                        let label = if computing {
+                            format!("{}...", algo.label())
+                        } else {
+                            algo.label().to_owned()
+                        };
+                        hash_btns = hash_btns.push(
+                            button(text(label).size(11).color(FG_TEXT))
+                                .padding([3, 10])
+                                .style(|_theme, status| {
+                                    let bg = match status {
+                                        button::Status::Hovered | button::Status::Pressed => {
+                                            BG_HOVER
+                                        }
+                                        _ => BG_CHROME,
+                                    };
+                                    button::Style {
+                                        background: Some(Background::Color(bg)),
+                                        text_color: FG_TEXT,
+                                        border: Border {
+                                            color: BORDER_SUBTLE,
+                                            width: 1.0,
+                                            radius: 2.0.into(),
+                                        },
+                                        ..button::Style::default()
+                                    }
+                                })
+                                .on_press(Message::ComputeHash(algo)),
+                        );
+                    }
+                    rows.push(hash_btns.into());
+
+                    for algo in HashAlgo::ALL {
+                        if let Some(state) = hashes.get(&algo) {
+                            let val_row: Element<'a, Message> = match state {
+                                HashState::Computing => row![
+                                    text(algo.label())
+                                        .size(11)
+                                        .color(FG_MUTED)
+                                        .width(Length::Fixed(80.0)),
+                                    text("Computing...").size(11).color(FG_MUTED),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .into(),
+                                HashState::Ready(hex) => row![
+                                    text(algo.label())
+                                        .size(11)
+                                        .color(FG_MUTED)
+                                        .width(Length::Fixed(80.0)),
+                                    text(hex.as_str())
+                                        .size(11)
+                                        .font(Font::MONOSPACE)
+                                        .color(FG_TEXT)
+                                        .width(Length::Fill),
+                                    action_button(
+                                        "Copy",
+                                        BG_CHROME,
+                                        Message::CopyText {
+                                            label: algo.label(),
+                                            value: hex.clone(),
+                                        },
+                                    ),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .into(),
+                                HashState::Error(err) => row![
+                                    text(algo.label())
+                                        .size(11)
+                                        .color(FG_MUTED)
+                                        .width(Length::Fixed(80.0)),
+                                    text(format!("Error: {err}"))
+                                        .size(11)
+                                        .color(Color::from_rgb(0.95, 0.45, 0.45)),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .into(),
+                            };
+                            rows.push(val_row);
+                        }
+                    }
+                }
+
                 rows.push(horizontal_rule(1).into());
                 rows.push(
                     row![
@@ -1844,7 +1997,10 @@ impl GuiApp {
                         action_button(
                             "Copy Path",
                             BG_CHROME,
-                            Message::CopyText(props.path.display().to_string()),
+                            Message::CopyText {
+                                label: "path",
+                                value: props.path.display().to_string(),
+                            },
                         ),
                         action_button("Close", BG_SELECTED, Message::ModalCancel),
                     ]
@@ -1855,8 +2011,8 @@ impl GuiApp {
             }
         };
 
-        let card_width = if matches!(modal, Modal::Properties(_)) {
-            460.0
+        let card_width = if matches!(modal, Modal::Properties { .. }) {
+            580.0
         } else {
             380.0
         };

@@ -17,6 +17,7 @@ pub struct EntryProperties {
     pub name: String,
     pub path: PathBuf,
     pub kind_label: String,
+    pub is_file: bool,
     pub size_bytes: u64,
     pub dir_counts: Option<(usize, usize)>,
     pub truncated: bool,
@@ -24,6 +25,81 @@ pub struct EntryProperties {
     pub created_secs: Option<u64>,
     pub readonly: bool,
     pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HashAlgo {
+    Sha256,
+    Sha1,
+    Md5,
+}
+
+impl HashAlgo {
+    pub const ALL: [Self; 3] = [Self::Sha256, Self::Sha1, Self::Md5];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sha256 => "SHA-256",
+            Self::Sha1 => "SHA-1",
+            Self::Md5 => "MD5",
+        }
+    }
+}
+
+/// Stream-hash `path` using the requested algorithm and return its lowercase hex digest.
+pub fn compute_file_hash(path: &Path, algo: HashAlgo) -> Result<String, CoreError> {
+    use md5::Md5;
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+
+    fn to_hex(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    let mut file = fs::File::open(path)?;
+    let mut buf = [0u8; 65_536];
+
+    match algo {
+        HashAlgo::Sha256 => {
+            let mut hasher = Sha256::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(to_hex(&hasher.finalize()))
+        }
+        HashAlgo::Sha1 => {
+            let mut hasher = Sha1::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(to_hex(&hasher.finalize()))
+        }
+        HashAlgo::Md5 => {
+            let mut hasher = Md5::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(to_hex(&hasher.finalize()))
+        }
+    }
 }
 
 /// Inspect metadata and (for folders) bounded recursive size/counts for `path`.
@@ -118,6 +194,7 @@ pub fn inspect_properties(path: &Path) -> Result<EntryProperties, CoreError> {
         name,
         path: path.to_path_buf(),
         kind_label,
+        is_file: meta.is_file(),
         size_bytes,
         dir_counts,
         truncated,
@@ -695,8 +772,29 @@ mod tests {
 
         let dir_props = inspect_properties(dir.path()).unwrap();
         assert_eq!(dir_props.kind_label, "Folder");
+        assert!(!dir_props.is_file);
         assert_eq!(dir_props.size_bytes, 16);
         assert_eq!(dir_props.dir_counts, Some((2, 1)));
         assert!(!dir_props.truncated);
+    }
+
+    #[test]
+    fn compute_file_hash_matches_known_vectors() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("sample.txt");
+        fs::write(&file, b"hello world").unwrap();
+
+        assert_eq!(
+            compute_file_hash(&file, HashAlgo::Sha256).unwrap(),
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
+        assert_eq!(
+            compute_file_hash(&file, HashAlgo::Sha1).unwrap(),
+            "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"
+        );
+        assert_eq!(
+            compute_file_hash(&file, HashAlgo::Md5).unwrap(),
+            "5eb63bbbe01eeed093cb22bb8f5acdc3"
+        );
     }
 }

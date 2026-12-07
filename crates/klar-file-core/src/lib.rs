@@ -13,5 +13,6 @@ pub use config::{ConfiguredPlace, FileConfig};
 pub use error::CoreError;
 pub use icon::{IconBitmap, extract_entry_icon, icon_cache_key};
 pub use ops::{
-    Place, home_dir, list_places, open_terminal_at, open_with_os, reveal_in_system_explorer,
+    Place, dir_fingerprint, home_dir, list_places, open_terminal_at, open_with_os,
+    reveal_in_system_explorer,
 };

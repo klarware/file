@@ -12,6 +12,41 @@ pub struct Place {
     pub is_drive: bool,
 }
 
+/// Compute a lightweight fingerprint of `dir` (directory mtime, entry count, and a hash of
+/// entry names + sizes/mtimes) for live auto-refresh without holding open OS directory handles.
+pub fn dir_fingerprint(dir: &Path) -> Option<(u64, usize, u64)> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::time::UNIX_EPOCH;
+
+    let dir_mtime = fs::metadata(dir)
+        .ok()?
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+
+    let rd = fs::read_dir(dir).ok()?;
+    let mut count: usize = 0;
+    let mut combined: u64 = 0;
+    for entry in rd.flatten() {
+        count += 1;
+        let mut h = DefaultHasher::new();
+        entry.file_name().hash(&mut h);
+        if let Ok(meta) = entry.metadata() {
+            meta.len().hash(&mut h);
+            if let Ok(m) = meta.modified()
+                && let Ok(d) = m.duration_since(UNIX_EPOCH)
+            {
+                d.as_secs().hash(&mut h);
+            }
+        }
+        // Order-independent combine so directory iteration order differences don't trigger refresh
+        combined ^= h.finish();
+    }
+    Some((dir_mtime, count, combined))
+}
+
 /// Validate a single file or folder name (not a path).
 pub fn validate_entry_name(raw: &str) -> Result<&str, CoreError> {
     let name = raw.trim();
@@ -501,5 +536,26 @@ mod tests {
         assert!(!file.exists());
         assert!(!nested.exists());
         assert!(copy1.is_file());
+    }
+
+    #[test]
+    fn dir_fingerprint_detects_create_rename_and_delete() {
+        let dir = TempDir::new().unwrap();
+        let fp0 = dir_fingerprint(dir.path()).unwrap();
+
+        let a = dir.path().join("alpha.txt");
+        fs::write(&a, "hello").unwrap();
+        let fp1 = dir_fingerprint(dir.path()).unwrap();
+        assert_ne!(fp0, fp1);
+
+        let b = dir.path().join("beta.txt");
+        fs::rename(&a, &b).unwrap();
+        let fp2 = dir_fingerprint(dir.path()).unwrap();
+        assert_ne!(fp1, fp2);
+
+        fs::remove_file(&b).unwrap();
+        let fp3 = dir_fingerprint(dir.path()).unwrap();
+        assert_ne!(fp2, fp3);
+        assert_eq!(fp3.1, 0);
     }
 }

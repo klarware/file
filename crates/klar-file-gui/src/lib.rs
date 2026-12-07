@@ -12,11 +12,11 @@ use iced::widget::{
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Point, Size, Subscription,
-    Task, Theme, window,
+    Task, Theme, time, window,
 };
 use klar_file_core::{
-    Browser, ClipboardOp, FileConfig, IconBitmap, Place, SortKey, SortOrder, extract_entry_icon,
-    format_modified_time, icon_cache_key, open_terminal_at, open_with_os,
+    Browser, ClipboardOp, FileConfig, IconBitmap, Place, SortKey, SortOrder, dir_fingerprint,
+    extract_entry_icon, format_modified_time, icon_cache_key, open_terminal_at, open_with_os,
     reveal_in_system_explorer,
 };
 
@@ -121,6 +121,8 @@ enum Message {
     ModalSubmit,
     ModalCancel,
     IconsLoaded(Vec<(String, Option<IconBitmap>)>),
+    WatchTick,
+    WatchChecked(PathBuf, Option<(u64, usize, u64)>),
     ExitApp,
 }
 
@@ -167,6 +169,8 @@ struct GuiApp {
     status_msg: String,
     icon_cache: HashMap<String, Option<iced_image::Handle>>,
     icons_in_flight: HashSet<String>,
+    last_dir_fingerprint: Option<(u64, usize, u64)>,
+    watch_in_flight: bool,
 }
 
 impl GuiApp {
@@ -200,6 +204,8 @@ impl GuiApp {
             status_msg: String::new(),
             icon_cache: HashMap::new(),
             icons_in_flight: HashSet::new(),
+            last_dir_fingerprint: None,
+            watch_in_flight: false,
         }
     }
 
@@ -260,6 +266,8 @@ impl GuiApp {
             | Message::WindowResized(_)
             | Message::ModifiersChanged(_)
             | Message::IconsLoaded(_)
+            | Message::WatchTick
+            | Message::WatchChecked(_, _)
             | Message::KeyEvent { .. } => {}
             _ => {
                 self.open_menu = None;
@@ -333,6 +341,7 @@ impl GuiApp {
             Message::Navigate(path) => match self.browser.navigate(&path) {
                 Ok(()) => {
                     self.last_click = None;
+                    self.last_dir_fingerprint = None;
                     self.sync_path_input();
                     return self.request_missing_icons();
                 }
@@ -347,6 +356,7 @@ impl GuiApp {
                     self.status_msg = format!("Back failed: {e}");
                 } else {
                     self.last_click = None;
+                    self.last_dir_fingerprint = None;
                     self.sync_path_input();
                     return self.request_missing_icons();
                 }
@@ -360,6 +370,7 @@ impl GuiApp {
                     self.status_msg = format!("Forward failed: {e}");
                 } else {
                     self.last_click = None;
+                    self.last_dir_fingerprint = None;
                     self.sync_path_input();
                     return self.request_missing_icons();
                 }
@@ -369,12 +380,14 @@ impl GuiApp {
                     self.status_msg = format!("Up failed: {e}");
                 } else {
                     self.last_click = None;
+                    self.last_dir_fingerprint = None;
                     self.sync_path_input();
                     return self.request_missing_icons();
                 }
             }
             Message::Refresh => {
                 self.last_click = None;
+                self.last_dir_fingerprint = None;
                 if let Some(ref p) = self.config_path {
                     self.config = FileConfig::load_or_init(p);
                 }
@@ -614,6 +627,46 @@ impl GuiApp {
                     self.icon_cache.insert(key, handle);
                 }
             }
+            Message::WatchTick => {
+                if self.watch_in_flight
+                    || self.modal.is_some()
+                    || self.context_menu.is_some()
+                    || self.open_menu.is_some()
+                {
+                    return Task::none();
+                }
+                self.watch_in_flight = true;
+                let dir = self.browser.current_dir().to_path_buf();
+                return Task::perform(
+                    async move {
+                        let d = dir.clone();
+                        let fp = tokio::task::spawn_blocking(move || dir_fingerprint(&d))
+                            .await
+                            .ok()
+                            .flatten();
+                        (dir, fp)
+                    },
+                    |(dir, fp)| Message::WatchChecked(dir, fp),
+                );
+            }
+            Message::WatchChecked(dir, fp) => {
+                self.watch_in_flight = false;
+                if dir != self.browser.current_dir() {
+                    return Task::none();
+                }
+                if let Some(new_fp) = fp {
+                    if let Some(prev_fp) = self.last_dir_fingerprint {
+                        if prev_fp != new_fp {
+                            self.last_dir_fingerprint = Some(new_fp);
+                            if self.browser.refresh().is_ok() {
+                                return self.request_missing_icons();
+                            }
+                        }
+                    } else {
+                        self.last_dir_fingerprint = Some(new_fp);
+                    }
+                }
+            }
             Message::ExitApp => return fast_exit(),
             Message::KeyEvent {
                 key,
@@ -840,7 +893,8 @@ impl GuiApp {
             _ => None,
         });
         let close = window::close_requests().map(|_| Message::ExitApp);
-        Subscription::batch([events, close])
+        let watch = time::every(Duration::from_millis(1500)).map(|_| Message::WatchTick);
+        Subscription::batch([events, close, watch])
     }
 
     fn menu_bar_button(&self, label: &'static str, kind: MenuKind) -> Element<'_, Message> {

@@ -1,9 +1,12 @@
+pub mod archive;
 pub mod browser;
 pub mod config;
 pub mod diag;
 pub mod error;
 pub mod icon;
 pub mod ops;
+
+pub use archive::{compress_to_zip, extract_zip_to_named_folder};
 
 pub use browser::{
     Browser, ClipboardOp, EntryKind, FileClipboard, FileEntry, SortKey, SortOrder,

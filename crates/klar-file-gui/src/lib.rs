@@ -16,8 +16,9 @@ use iced::{
 };
 use klar_file_core::{
     Browser, ClipboardOp, EntryProperties, FileConfig, IconBitmap, Place, SortKey, SortOrder,
-    dir_fingerprint, extract_entry_icon, format_modified_time, icon_cache_key, inspect_properties,
-    open_terminal_at, open_with_os, reveal_in_system_explorer,
+    compress_to_zip, dir_fingerprint, extract_entry_icon, extract_zip_to_named_folder,
+    format_modified_time, icon_cache_key, inspect_properties, open_terminal_at, open_with_os,
+    reveal_in_system_explorer,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-file-64.rgba");
@@ -118,6 +119,9 @@ enum Message {
     OpenRenameModal,
     OpenProperties(Option<PathBuf>),
     PropertiesLoaded(Result<EntryProperties, String>),
+    ExtractZip(PathBuf),
+    CompressSelected,
+    ArchiveFinished(Result<String, String>),
     RequestDelete {
         permanent: bool,
     },
@@ -649,6 +653,66 @@ impl GuiApp {
                 }
                 Err(e) => {
                     self.status_msg = format!("Properties failed: {e}");
+                }
+            },
+            Message::ExtractZip(zip_path) => {
+                let label = zip_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| zip_path.display().to_string());
+                self.status_msg = format!("Extracting '{label}'...");
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let dest = extract_zip_to_named_folder(&zip_path)?;
+                            let folder = dest
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| dest.display().to_string());
+                            Ok::<String, klar_file_core::CoreError>(format!(
+                                "Extracted to '{folder}'"
+                            ))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                    },
+                    Message::ArchiveFinished,
+                );
+            }
+            Message::CompressSelected => {
+                let paths = self.browser.selected_paths();
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                let dest_dir = self.browser.current_dir().to_path_buf();
+                self.status_msg = "Compressing to .zip...".to_owned();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let zip_path = compress_to_zip(&paths, &dest_dir)?;
+                            let name = zip_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| zip_path.display().to_string());
+                            Ok::<String, klar_file_core::CoreError>(format!("Created '{name}'"))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                    },
+                    Message::ArchiveFinished,
+                );
+            }
+            Message::ArchiveFinished(res) => match res {
+                Ok(msg) => {
+                    self.last_dir_fingerprint = None;
+                    let _ = self.browser.refresh();
+                    self.status_msg = msg;
+                    return self.request_missing_icons();
+                }
+                Err(e) => {
+                    self.status_msg = format!("Archive error: {e}");
                 }
             },
             Message::ModalCancel => {
@@ -1516,6 +1580,27 @@ impl GuiApp {
                     v.push(menu_item("Paste", "Ctrl+V", Message::Paste));
                 }
                 v.push(menu_item("Copy Path", "Ctrl+Shift+C", Message::CopyPath));
+                let selected = self.browser.selected_paths();
+                if !selected.is_empty() {
+                    v.push(horizontal_rule(1).into());
+                    if selected.len() == 1
+                        && selected[0].is_file()
+                        && selected[0]
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                    {
+                        let stem = selected[0]
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "folder".to_owned());
+                        v.push(menu_item(
+                            format!("Extract to '{stem}'"),
+                            "",
+                            Message::ExtractZip(selected[0].clone()),
+                        ));
+                    }
+                    v.push(menu_item("Compress to .zip", "", Message::CompressSelected));
+                }
                 v.push(horizontal_rule(1).into());
                 v.push(menu_item(
                     "Move to Trash",
@@ -1854,10 +1939,14 @@ fn col_header<'a>(label: String, width: Length, key: SortKey) -> Element<'a, Mes
         .into()
 }
 
-fn menu_item<'a>(label: &'a str, shortcut: &'a str, msg: Message) -> Element<'a, Message> {
+fn menu_item<'a>(
+    label: impl Into<String>,
+    shortcut: &'a str,
+    msg: Message,
+) -> Element<'a, Message> {
     button(
         row![
-            text(label).size(12).color(FG_TEXT),
+            text(label.into()).size(12).color(FG_TEXT),
             horizontal_space(),
             text(shortcut).size(11).color(FG_MUTED),
         ]

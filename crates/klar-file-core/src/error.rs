@@ -27,6 +27,9 @@ pub enum CoreError {
     #[error("config error: {0}")]
     Config(String),
 
+    #[error("archive error: {0}")]
+    Archive(String),
+
     #[error("failed to open '{path}': {source}")]
     Open {
         path: PathBuf,

@@ -11,8 +11,8 @@ use iced::widget::{
     scrollable, stack, text, text_input, vertical_rule,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Task, Theme,
-    window,
+    Alignment, Background, Border, Color, Element, Length, Padding, Point, Size, Subscription,
+    Task, Theme, window,
 };
 use klar_file_core::{
     Browser, ClipboardOp, FileConfig, IconBitmap, Place, SortKey, SortOrder, extract_entry_icon,
@@ -44,6 +44,18 @@ enum MenuKind {
     View,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ContextMenuKind {
+    Item,
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ContextMenu {
+    kind: ContextMenuKind,
+    pos: Point,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Modal {
     NewFolder {
@@ -71,6 +83,11 @@ enum Message {
     ToggleMenu(MenuKind),
     HoverMenu(MenuKind),
     CloseMenu,
+    OpenRowContextMenu(usize),
+    OpenBgContextMenu,
+    CloseContextMenu,
+    CursorMoved(Point),
+    WindowResized(Size),
     Navigate(PathBuf),
     GoBack,
     GoForward,
@@ -135,6 +152,10 @@ struct GuiApp {
     places: Vec<Place>,
     modifiers: Modifiers,
     open_menu: Option<MenuKind>,
+    context_menu: Option<ContextMenu>,
+    last_row_rclick: Option<Instant>,
+    cursor_pos: Point,
+    window_size: Size,
     modal: Option<Modal>,
     modal_input_id: text_input::Id,
     editing_path: bool,
@@ -164,6 +185,10 @@ impl GuiApp {
             places,
             modifiers: Modifiers::empty(),
             open_menu: None,
+            context_menu: None,
+            last_row_rclick: None,
+            cursor_pos: Point::ORIGIN,
+            window_size: Size::new(1024.0, 768.0),
             modal: None,
             modal_input_id: text_input::Id::unique(),
             editing_path: false,
@@ -228,10 +253,17 @@ impl GuiApp {
             Message::ToggleMenu(_)
             | Message::HoverMenu(_)
             | Message::CloseMenu
+            | Message::OpenRowContextMenu(_)
+            | Message::OpenBgContextMenu
+            | Message::CloseContextMenu
+            | Message::CursorMoved(_)
+            | Message::WindowResized(_)
             | Message::ModifiersChanged(_)
+            | Message::IconsLoaded(_)
             | Message::KeyEvent { .. } => {}
             _ => {
                 self.open_menu = None;
+                self.context_menu = None;
                 self.status_msg.clear();
             }
         }
@@ -254,6 +286,49 @@ impl GuiApp {
             }
             Message::CloseMenu => {
                 self.open_menu = None;
+            }
+            Message::OpenRowContextMenu(idx) => {
+                if self.modal.is_some() {
+                    return Task::none();
+                }
+                self.open_menu = None;
+                self.last_row_rclick = Some(Instant::now());
+                if let Some(entry) = self.browser.entries().get(idx)
+                    && !self.browser.selected().contains(&entry.path)
+                {
+                    self.browser.select_only(idx);
+                }
+                self.context_menu = Some(ContextMenu {
+                    kind: ContextMenuKind::Item,
+                    pos: self.cursor_pos,
+                });
+            }
+            Message::OpenBgContextMenu => {
+                if self.modal.is_some() {
+                    return Task::none();
+                }
+                if self
+                    .last_row_rclick
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(50))
+                {
+                    return Task::none();
+                }
+                self.open_menu = None;
+                self.context_menu = Some(ContextMenu {
+                    kind: ContextMenuKind::Background,
+                    pos: self.cursor_pos,
+                });
+            }
+            Message::CloseContextMenu => {
+                self.context_menu = None;
+            }
+            Message::CursorMoved(pos) => {
+                self.cursor_pos = pos;
+            }
+            Message::WindowResized(size) => {
+                if size.width > 0.0 && size.height > 0.0 {
+                    self.window_size = size;
+                }
             }
             Message::Navigate(path) => match self.browser.navigate(&path) {
                 Ok(()) => {
@@ -597,8 +672,12 @@ impl GuiApp {
             logical_char(&key) == Some(t) || logical_char(&modified_key) == Some(t)
         };
 
-        // Escape priority: menu -> path edit -> filter -> selection
+        // Escape priority: context menu -> menu -> path edit -> filter -> selection
         if let Key::Named(Named::Escape) = key {
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                return Task::none();
+            }
             if self.open_menu.is_some() {
                 self.open_menu = None;
                 return Task::none();
@@ -750,10 +829,14 @@ impl GuiApp {
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 Some(Message::ModifiersChanged(mods))
             }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                Some(Message::CursorMoved(position))
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => Some(Message::GoBack),
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
                 Some(Message::GoForward)
             }
+            Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
             _ => None,
         });
         let close = window::close_requests().map(|_| Message::ExitApp);
@@ -1170,38 +1253,41 @@ impl GuiApp {
             .padding([3, 8])
             .width(Length::Fill);
 
-            list_rows.push(
-                button(row_content)
-                    .width(Length::Fill)
-                    .padding(0)
-                    .style(move |_theme, status| {
-                        let bg = if is_sel {
-                            BG_SELECTED
-                        } else {
-                            match status {
-                                button::Status::Hovered | button::Status::Pressed => BG_HOVER,
-                                _ => {
-                                    if idx.is_multiple_of(2) {
-                                        BG_MAIN
-                                    } else {
-                                        Color::from_rgb(0.128, 0.132, 0.145)
-                                    }
+            let row_btn = button(row_content)
+                .width(Length::Fill)
+                .padding(0)
+                .style(move |_theme, status| {
+                    let bg = if is_sel {
+                        BG_SELECTED
+                    } else {
+                        match status {
+                            button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                            _ => {
+                                if idx.is_multiple_of(2) {
+                                    BG_MAIN
+                                } else {
+                                    Color::from_rgb(0.128, 0.132, 0.145)
                                 }
                             }
-                        };
-                        button::Style {
-                            background: Some(Background::Color(bg)),
-                            text_color: FG_TEXT,
-                            border: Border::default(),
-                            ..button::Style::default()
                         }
-                    })
-                    .on_press(Message::ClickRow(idx))
+                    };
+                    button::Style {
+                        background: Some(Background::Color(bg)),
+                        text_color: FG_TEXT,
+                        border: Border::default(),
+                        ..button::Style::default()
+                    }
+                })
+                .on_press(Message::ClickRow(idx));
+
+            list_rows.push(
+                mouse_area(row_btn)
+                    .on_right_press(Message::OpenRowContextMenu(idx))
                     .into(),
             );
         }
 
-        let file_pane_body: Element<'_, Message> = if list_rows.is_empty() {
+        let file_pane_inner: Element<'_, Message> = if list_rows.is_empty() {
             let empty_msg = if self.browser.filter().is_empty() {
                 "Folder is empty"
             } else {
@@ -1225,6 +1311,10 @@ impl GuiApp {
                 })
                 .into()
         };
+
+        let file_pane_body: Element<'_, Message> = mouse_area(file_pane_inner)
+            .on_right_press(Message::OpenBgContextMenu)
+            .into();
 
         let main_pane = column![header_bar, horizontal_rule(1), file_pane_body]
             .width(Length::Fill)
@@ -1302,9 +1392,122 @@ impl GuiApp {
 
         if let Some(modal) = &self.modal {
             stack![base, self.modal_overlay(modal)].into()
+        } else if let Some(ctx) = self.context_menu {
+            stack![base, self.context_menu_overlay(ctx)].into()
         } else {
             base.into()
         }
+    }
+
+    fn context_menu_overlay(&self, ctx: ContextMenu) -> Element<'_, Message> {
+        let has_clip = self.browser.clipboard().is_some();
+        let is_cur_pinned = self.config.is_pinned(self.browser.current_dir());
+        let menu_w = 215.0_f32;
+
+        let items: Vec<Element<'_, Message>> = match ctx.kind {
+            ContextMenuKind::Item => {
+                let mut v = vec![
+                    menu_item("Open", "Enter", Message::ActivateFocused),
+                    menu_item("Rename", "F2", Message::OpenRenameModal),
+                    horizontal_rule(1).into(),
+                    menu_item("Copy", "Ctrl+C", Message::CopySelected),
+                    menu_item("Cut", "Ctrl+X", Message::CutSelected),
+                ];
+                if has_clip {
+                    v.push(menu_item("Paste", "Ctrl+V", Message::Paste));
+                }
+                v.push(menu_item("Copy Path", "Ctrl+Shift+C", Message::CopyPath));
+                v.push(horizontal_rule(1).into());
+                v.push(menu_item(
+                    "Move to Trash",
+                    "Del",
+                    Message::RequestDelete { permanent: false },
+                ));
+                v.push(menu_item(
+                    "Delete Permanently",
+                    "Shift+Del",
+                    Message::RequestDelete { permanent: true },
+                ));
+                v.push(horizontal_rule(1).into());
+                v.push(menu_item(
+                    "Reveal in Explorer",
+                    "",
+                    Message::RevealInExplorer,
+                ));
+                v
+            }
+            ContextMenuKind::Background => {
+                let mut v = vec![menu_item(
+                    "New Folder",
+                    "Ctrl+Shift+N",
+                    Message::OpenNewFolderModal,
+                )];
+                if has_clip {
+                    v.push(menu_item("Paste", "Ctrl+V", Message::Paste));
+                }
+                v.push(horizontal_rule(1).into());
+                v.push(menu_item("Refresh", "F5", Message::Refresh));
+                v.push(menu_item("Open Terminal Here", "", Message::OpenTerminal));
+                v.push(menu_item(
+                    if is_cur_pinned {
+                        "Unpin Current Folder"
+                    } else {
+                        "Pin Current Folder"
+                    },
+                    "",
+                    Message::TogglePinCurrent,
+                ));
+                v.push(menu_item(
+                    "Reveal in Explorer",
+                    "",
+                    Message::RevealInExplorer,
+                ));
+                v
+            }
+        };
+        let est_h = (items.len() as f32) * 26.0 + 12.0;
+        let x = ctx
+            .pos
+            .x
+            .min((self.window_size.width - menu_w - 8.0).max(4.0))
+            .max(4.0);
+        let y = ctx
+            .pos
+            .y
+            .min((self.window_size.height - est_h - 8.0).max(4.0))
+            .max(4.0);
+
+        let panel = container(column(items).spacing(1).padding(4))
+            .width(Length::Fixed(menu_w))
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(BG_MENU)),
+                border: Border {
+                    color: BORDER_MENU,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            });
+
+        let backdrop = mouse_area(
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::CloseContextMenu)
+        .on_right_press(Message::CloseContextMenu);
+
+        let positioned = container(opaque(panel))
+            .padding(Padding {
+                top: y,
+                left: x,
+                right: 0.0,
+                bottom: 0.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        stack![backdrop, positioned].into()
     }
 
     fn modal_overlay<'a>(&'a self, modal: &'a Modal) -> Element<'a, Message> {

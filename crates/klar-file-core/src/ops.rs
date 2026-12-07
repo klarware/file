@@ -12,6 +12,122 @@ pub struct Place {
     pub is_drive: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryProperties {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind_label: String,
+    pub size_bytes: u64,
+    pub dir_counts: Option<(usize, usize)>,
+    pub truncated: bool,
+    pub modified_secs: Option<u64>,
+    pub created_secs: Option<u64>,
+    pub readonly: bool,
+    pub hidden: bool,
+}
+
+/// Inspect metadata and (for folders) bounded recursive size/counts for `path`.
+pub fn inspect_properties(path: &Path) -> Result<EntryProperties, CoreError> {
+    use std::time::UNIX_EPOCH;
+
+    const MAX_WALK_ENTRIES: usize = 50_000;
+
+    let sym_meta = fs::symlink_metadata(path)?;
+    let is_symlink = sym_meta.file_type().is_symlink();
+    let meta = fs::metadata(path).unwrap_or(sym_meta);
+
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+
+    let kind_label = if is_symlink {
+        if meta.is_dir() {
+            "Folder (Symbolic Link)".to_owned()
+        } else {
+            "Symbolic Link".to_owned()
+        }
+    } else if meta.is_dir() {
+        "Folder".to_owned()
+    } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        format!("{} File", ext.to_ascii_uppercase())
+    } else {
+        "File".to_owned()
+    };
+
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let created_secs = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let readonly = meta.permissions().readonly();
+
+    #[cfg(target_os = "windows")]
+    let hidden = {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & 0x2) != 0
+    };
+    #[cfg(not(target_os = "windows"))]
+    let hidden = name.starts_with('.');
+
+    let (size_bytes, dir_counts, truncated) = if meta.is_dir() && !is_symlink {
+        let mut total_bytes: u64 = 0;
+        let mut files: usize = 0;
+        let mut folders: usize = 0;
+        let mut visited: usize = 0;
+        let mut truncated = false;
+        let mut stack = vec![path.to_path_buf()];
+
+        'walk: while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                visited += 1;
+                if visited > MAX_WALK_ENTRIES {
+                    truncated = true;
+                    break 'walk;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    files += 1;
+                } else if ft.is_dir() {
+                    folders += 1;
+                    stack.push(entry.path());
+                } else {
+                    files += 1;
+                    if let Ok(m) = entry.metadata() {
+                        total_bytes = total_bytes.saturating_add(m.len());
+                    }
+                }
+            }
+        }
+        (total_bytes, Some((files, folders)), truncated)
+    } else {
+        (meta.len(), None, false)
+    };
+
+    Ok(EntryProperties {
+        name,
+        path: path.to_path_buf(),
+        kind_label,
+        size_bytes,
+        dir_counts,
+        truncated,
+        modified_secs,
+        created_secs,
+        readonly,
+        hidden,
+    })
+}
+
 /// Compute a lightweight fingerprint of `dir` (directory mtime, entry count, and a hash of
 /// entry names + sizes/mtimes) for live auto-refresh without holding open OS directory handles.
 pub fn dir_fingerprint(dir: &Path) -> Option<(u64, usize, u64)> {
@@ -557,5 +673,30 @@ mod tests {
         let fp3 = dir_fingerprint(dir.path()).unwrap();
         assert_ne!(fp2, fp3);
         assert_eq!(fp3.1, 0);
+    }
+
+    #[test]
+    fn inspect_properties_file_and_folder() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("docs");
+        fs::create_dir(&sub).unwrap();
+        let f1 = sub.join("notes.md");
+        let f2 = dir.path().join("readme.txt");
+        fs::write(&f1, "hello world").unwrap();
+        fs::write(&f2, "12345").unwrap();
+
+        let file_props = inspect_properties(&f1).unwrap();
+        assert_eq!(file_props.name, "notes.md");
+        assert_eq!(file_props.kind_label, "MD File");
+        assert_eq!(file_props.size_bytes, 11);
+        assert_eq!(file_props.dir_counts, None);
+        assert!(!file_props.truncated);
+        assert!(file_props.modified_secs.is_some());
+
+        let dir_props = inspect_properties(dir.path()).unwrap();
+        assert_eq!(dir_props.kind_label, "Folder");
+        assert_eq!(dir_props.size_bytes, 16);
+        assert_eq!(dir_props.dir_counts, Some((2, 1)));
+        assert!(!dir_props.truncated);
     }
 }

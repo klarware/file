@@ -15,9 +15,9 @@ use iced::{
     Task, Theme, time, window,
 };
 use klar_file_core::{
-    Browser, ClipboardOp, FileConfig, IconBitmap, Place, SortKey, SortOrder, dir_fingerprint,
-    extract_entry_icon, format_modified_time, icon_cache_key, open_terminal_at, open_with_os,
-    reveal_in_system_explorer,
+    Browser, ClipboardOp, EntryProperties, FileConfig, IconBitmap, Place, SortKey, SortOrder,
+    dir_fingerprint, extract_entry_icon, format_modified_time, icon_cache_key, inspect_properties,
+    open_terminal_at, open_with_os, reveal_in_system_explorer,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-file-64.rgba");
@@ -69,6 +69,7 @@ enum Modal {
         paths: Vec<PathBuf>,
         permanent: bool,
     },
+    Properties(EntryProperties),
 }
 
 #[derive(Debug, Clone)]
@@ -111,9 +112,12 @@ enum Message {
     CutSelected,
     Paste,
     CopyPath,
+    CopyText(String),
     SelectAll,
     OpenNewFolderModal,
     OpenRenameModal,
+    OpenProperties(Option<PathBuf>),
+    PropertiesLoaded(Result<EntryProperties, String>),
     RequestDelete {
         permanent: bool,
     },
@@ -611,8 +615,42 @@ impl GuiApp {
                             Err(e) => self.status_msg = format!("Delete failed: {e}"),
                         }
                     }
+                    Modal::Properties(_) => {}
                 }
             }
+            Message::CopyText(value) => {
+                if let Some(cb) = self.clipboard.get_mut() {
+                    if cb.set_text(value).is_ok() {
+                        self.status_msg = "Copied path to clipboard".to_owned();
+                    } else {
+                        self.status_msg = "Failed to access clipboard".to_owned();
+                    }
+                }
+            }
+            Message::OpenProperties(target) => {
+                let path = target
+                    .or_else(|| self.browser.focused_entry().map(|e| e.path.clone()))
+                    .or_else(|| self.browser.selected_paths().into_iter().next())
+                    .unwrap_or_else(|| self.browser.current_dir().to_path_buf());
+                self.status_msg = "Inspecting properties...".to_owned();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || inspect_properties(&path))
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| e.to_string()))
+                    },
+                    Message::PropertiesLoaded,
+                );
+            }
+            Message::PropertiesLoaded(res) => match res {
+                Ok(props) => {
+                    self.modal = Some(Modal::Properties(props));
+                }
+                Err(e) => {
+                    self.status_msg = format!("Properties failed: {e}");
+                }
+            },
             Message::ModalCancel => {
                 self.modal = None;
             }
@@ -697,6 +735,11 @@ impl GuiApp {
             {
                 return self.update(Message::ModalSubmit);
             }
+            if matches!(modal, Modal::Properties(_))
+                && let Key::Named(Named::Enter) = key
+            {
+                return self.update(Message::ModalCancel);
+            }
             return Task::none();
         }
 
@@ -751,6 +794,7 @@ impl GuiApp {
                 Key::Named(Named::ArrowLeft) => return self.update(Message::GoBack),
                 Key::Named(Named::ArrowRight) => return self.update(Message::GoForward),
                 Key::Named(Named::ArrowUp) => return self.update(Message::GoUp),
+                Key::Named(Named::Enter) => return self.update(Message::OpenProperties(None)),
                 _ => {
                     if is_char('f') {
                         return self.update(Message::ToggleMenu(MenuKind::File));
@@ -931,6 +975,7 @@ impl GuiApp {
                     menu_divider(),
                     menu_item("Open in Terminal", "Ctrl+T", Message::OpenTerminal),
                     menu_item("Open in System Explorer", "", Message::RevealInExplorer),
+                    menu_item("Properties", "Alt+Enter", Message::OpenProperties(None)),
                     menu_item("Refresh", "F5", Message::Refresh),
                     menu_divider(),
                     menu_item("Exit", "Ctrl+Q", Message::ExitApp),
@@ -1488,6 +1533,11 @@ impl GuiApp {
                     "",
                     Message::RevealInExplorer,
                 ));
+                v.push(menu_item(
+                    "Properties",
+                    "Alt+Enter",
+                    Message::OpenProperties(None),
+                ));
                 v
             }
             ContextMenuKind::Background => {
@@ -1515,6 +1565,11 @@ impl GuiApp {
                     "Reveal in Explorer",
                     "",
                     Message::RevealInExplorer,
+                ));
+                v.push(menu_item(
+                    "Properties",
+                    "Alt+Enter",
+                    Message::OpenProperties(Some(self.browser.current_dir().to_path_buf())),
                 ));
                 v
             }
@@ -1646,10 +1701,82 @@ impl GuiApp {
                 .padding(18)
                 .into()
             }
+            Modal::Properties(props) => {
+                let plus = if props.truncated { "+" } else { "" };
+                let size_str = format!(
+                    "{}{plus} ({}{plus} bytes)",
+                    format_bytes(props.size_bytes),
+                    format_commas(props.size_bytes),
+                );
+                let mut rows: Vec<Element<'a, Message>> = vec![
+                    text(format!("Properties — {}", props.name))
+                        .size(15)
+                        .color(FG_TEXT)
+                        .into(),
+                    horizontal_rule(1).into(),
+                    prop_row("Type", props.kind_label.clone()),
+                    prop_row("Path", props.path.display().to_string()),
+                    prop_row("Size", size_str),
+                ];
+                if let Some((files, folders)) = props.dir_counts {
+                    rows.push(prop_row(
+                        "Contents",
+                        format!(
+                            "{}{plus} file(s), {}{plus} folder(s)",
+                            format_commas(files as u64),
+                            format_commas(folders as u64),
+                        ),
+                    ));
+                }
+                let modified_str = props
+                    .modified_secs
+                    .map(format_modified_time)
+                    .unwrap_or_else(|| "—".to_owned());
+                let created_str = props
+                    .created_secs
+                    .map(format_modified_time)
+                    .unwrap_or_else(|| "—".to_owned());
+                rows.push(prop_row("Modified", modified_str));
+                rows.push(prop_row("Created", created_str));
+
+                let mut attrs = Vec::new();
+                if props.readonly {
+                    attrs.push("Read-only");
+                }
+                if props.hidden {
+                    attrs.push("Hidden");
+                }
+                let attr_str = if attrs.is_empty() {
+                    "Normal".to_owned()
+                } else {
+                    attrs.join(", ")
+                };
+                rows.push(prop_row("Attributes", attr_str));
+                rows.push(horizontal_rule(1).into());
+                rows.push(
+                    row![
+                        horizontal_space(),
+                        action_button(
+                            "Copy Path",
+                            BG_CHROME,
+                            Message::CopyText(props.path.display().to_string()),
+                        ),
+                        action_button("Close", BG_SELECTED, Message::ModalCancel),
+                    ]
+                    .spacing(6)
+                    .into(),
+                );
+                column(rows).spacing(8).padding(18).into()
+            }
         };
 
+        let card_width = if matches!(modal, Modal::Properties(_)) {
+            460.0
+        } else {
+            380.0
+        };
         let card = container(dialog_content)
-            .width(Length::Fixed(380.0))
+            .width(Length::Fixed(card_width))
             .style(|_theme| container::Style {
                 background: Some(Background::Color(BG_MENU)),
                 border: Border {
@@ -1794,6 +1921,31 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn format_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn prop_row<'a>(label: &'a str, value: String) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(12)
+            .color(FG_MUTED)
+            .width(Length::Fixed(80.0)),
+        text(value).size(12).color(FG_TEXT).width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Start)
+    .into()
 }
 
 fn fast_exit() -> Task<Message> {

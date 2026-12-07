@@ -9,6 +9,7 @@ description = "Cross-platform iced GUI frontend for Klar File"
 klar-file-core.workspace = true
 iced.workspace = true
 arboard.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

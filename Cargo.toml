@@ -21,7 +21,8 @@ tempfile = "3"
 open = "5"
 trash = "5"
 arboard = "3"
-iced = { version = "0.13", default-features = false, features = ["wgpu"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "image", "tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
 
 [profile.release]

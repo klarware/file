@@ -1,18 +1,21 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::widget::image as iced_image;
 use iced::widget::{
     button, center, column, container, horizontal_rule, horizontal_space, mouse_area, opaque, row,
     scrollable, stack, text, text_input, vertical_rule,
 };
 use iced::{
-    Background, Border, Color, Element, Length, Padding, Subscription, Task, Theme, window,
+    Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Task, Theme,
+    window,
 };
 use klar_file_core::{
-    Browser, ClipboardOp, FileConfig, Place, SortKey, SortOrder, open_terminal_at, open_with_os,
-    reveal_in_system_explorer,
+    Browser, ClipboardOp, FileConfig, IconBitmap, Place, SortKey, SortOrder, extract_entry_icon,
+    icon_cache_key, open_terminal_at, open_with_os, reveal_in_system_explorer,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-file-64.rgba");
@@ -98,6 +101,7 @@ enum Message {
     ModalInputChanged(String),
     ModalSubmit,
     ModalCancel,
+    IconsLoaded(Vec<(String, Option<IconBitmap>)>),
     ExitApp,
 }
 
@@ -138,6 +142,8 @@ struct GuiApp {
     last_click: Option<(Instant, usize)>,
     clipboard: LazyClipboard,
     status_msg: String,
+    icon_cache: HashMap<String, Option<iced_image::Handle>>,
+    icons_in_flight: HashSet<String>,
 }
 
 impl GuiApp {
@@ -165,7 +171,39 @@ impl GuiApp {
             last_click: None,
             clipboard: LazyClipboard::Uninit,
             status_msg: String::new(),
+            icon_cache: HashMap::new(),
+            icons_in_flight: HashSet::new(),
         }
+    }
+
+    fn request_missing_icons(&mut self) -> Task<Message> {
+        let mut missing = Vec::new();
+        for entry in self.browser.entries() {
+            let key = icon_cache_key(&entry.path, entry.kind);
+            if !self.icon_cache.contains_key(&key) && self.icons_in_flight.insert(key.clone()) {
+                missing.push((key, entry.path.clone(), entry.kind));
+            }
+        }
+        if missing.is_empty() {
+            return Task::none();
+        }
+        let fallback_keys: Vec<String> = missing.iter().map(|(k, _, _)| k.clone()).collect();
+        Task::perform(
+            async move {
+                match tokio::task::spawn_blocking(move || {
+                    missing
+                        .into_iter()
+                        .map(|(k, p, kind)| (k, extract_entry_icon(&p, kind)))
+                        .collect()
+                })
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => fallback_keys.into_iter().map(|k| (k, None)).collect(),
+                }
+            },
+            Message::IconsLoaded,
+        )
     }
 
     fn title(&self) -> String {
@@ -219,6 +257,7 @@ impl GuiApp {
                 Ok(()) => {
                     self.last_click = None;
                     self.sync_path_input();
+                    return self.request_missing_icons();
                 }
                 Err(e) => self.status_msg = format!("Cannot open '{}': {e}", path.display()),
             },
@@ -228,6 +267,7 @@ impl GuiApp {
                 } else {
                     self.last_click = None;
                     self.sync_path_input();
+                    return self.request_missing_icons();
                 }
             }
             Message::GoForward => {
@@ -236,6 +276,7 @@ impl GuiApp {
                 } else {
                     self.last_click = None;
                     self.sync_path_input();
+                    return self.request_missing_icons();
                 }
             }
             Message::GoUp => {
@@ -244,6 +285,7 @@ impl GuiApp {
                 } else {
                     self.last_click = None;
                     self.sync_path_input();
+                    return self.request_missing_icons();
                 }
             }
             Message::Refresh => {
@@ -256,6 +298,7 @@ impl GuiApp {
                     self.status_msg = format!("Refresh failed: {e}");
                 } else {
                     self.status_msg = "Refreshed".to_owned();
+                    return self.request_missing_icons();
                 }
             }
             Message::TogglePinCurrent => {
@@ -327,6 +370,7 @@ impl GuiApp {
             Message::ToggleHidden => {
                 self.last_click = None;
                 self.browser.toggle_hidden();
+                return self.request_missing_icons();
             }
             Message::ClickRow(idx) => {
                 self.editing_path = false;
@@ -473,6 +517,17 @@ impl GuiApp {
             }
             Message::ModalCancel => {
                 self.modal = None;
+            }
+            Message::IconsLoaded(loaded) => {
+                for (key, bitmap) in loaded {
+                    self.icons_in_flight.remove(&key);
+                    if self.icon_cache.len() >= 512 {
+                        self.icon_cache.clear();
+                    }
+                    let handle =
+                        bitmap.map(|b| iced_image::Handle::from_rgba(b.width, b.height, b.rgba));
+                    self.icon_cache.insert(key, handle);
+                }
             }
             Message::ExitApp => return fast_exit(),
             Message::KeyEvent {
@@ -1059,16 +1114,26 @@ impl GuiApp {
                 format_bytes(entry.size)
             };
 
-            let row_content = row![
-                row![
+            let key = icon_cache_key(&entry.path, entry.kind);
+            let leading: Element<'_, Message> =
+                if let Some(Some(handle)) = self.icon_cache.get(&key) {
+                    iced_image::Image::new(handle.clone())
+                        .width(Length::Fixed(16.0))
+                        .height(Length::Fixed(16.0))
+                        .into()
+                } else {
                     text(badge)
                         .size(12)
                         .color(badge_color)
-                        .width(Length::Fixed(14.0)),
-                    text(&entry.name).size(12).color(name_color),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(6)),
+                        .width(Length::Fixed(16.0))
+                        .into()
+                };
+
+            let row_content = row![
+                row![leading, text(&entry.name).size(12).color(name_color),]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Length::FillPortion(6)),
                 text(entry.type_label())
                     .size(11)
                     .color(FG_MUTED)
@@ -1078,6 +1143,7 @@ impl GuiApp {
                     .color(FG_MUTED)
                     .width(Length::FillPortion(2)),
             ]
+            .align_y(Alignment::Center)
             .padding([3, 8])
             .width(Length::Fill);
 
@@ -1469,7 +1535,11 @@ pub fn run(browser: Browser) -> iced::Result {
             exit_on_close_request: false,
             ..window::Settings::default()
         })
-        .run_with(move || (initial, Task::none()))
+        .run_with(move || {
+            let mut app = initial;
+            let task = app.request_missing_icons();
+            (app, task)
+        })
 }
 
 #[cfg(test)]
